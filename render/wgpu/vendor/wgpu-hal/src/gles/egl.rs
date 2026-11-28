@@ -1085,6 +1085,23 @@ unsafe impl Send for Surface {}
 unsafe impl Sync for Surface {}
 
 impl Surface {
+    /// Inspect the currently configured Android EGL window for presentation timestamps.
+    ///
+    /// # Safety
+    /// The callback must only query or enable frame timing. It must not retain,
+    /// destroy, swap, or reconfigure either handle.
+    #[cfg(target_os = "android")]
+    pub unsafe fn with_android_egl_surface<T>(
+        &self,
+        query: impl FnOnce(*mut ffi::c_void, *mut ffi::c_void) -> T,
+    ) -> Option<T> {
+        let swapchain = self.swapchain.read();
+        Some(query(
+            self.egl.display.as_ptr(),
+            swapchain.as_ref()?.surface.as_ptr(),
+        ))
+    }
+
     pub(super) unsafe fn present(
         &self,
         _suf_texture: super::Texture,

@@ -72,10 +72,8 @@ fn unloading_avm1_content_from_an_as3_loader_stops_its_execution_list() {
             Gc::new(context.gc(), (movie.downgrade(), content.downgrade())),
         )
     });
-    player.update(|context| {
-        let metrics = context.gc().metrics();
-        metrics.adjust_debt(metrics.total_gc_count() as f64 * 4.0 + 1024.0);
-    });
+    player.request_full_gc();
+    player.update(|_| {});
     player.mutate_with_update_context(|context| {
         let (movie, content) = *context.dynamic_root.fetch(&weak);
         assert!(movie.upgrade(context.gc()).is_none());

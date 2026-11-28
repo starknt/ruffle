@@ -403,6 +403,9 @@ impl ExternalGcPacing {
 pub struct Player {
     gc_memory: ruffle_memory::MemoryLease,
     external_gc: ExternalGcPacing,
+    full_gc_requested: bool,
+    tick_deadline: Option<Instant>,
+    gc_serviced_this_tick: bool,
     render_epoch: u64,
     snapshots: crate::display_object::snapshot::Cache,
     /// The version of the player we're emulating.
@@ -742,8 +745,26 @@ impl Player {
     }
 
     pub fn tick(&mut self, dt: FloatDuration) -> Result<(), ruffle_render::error::RenderFailure> {
+        self.tick_with_deadline(
+            dt,
+            Instant::now() + self.frame_duration().to_std().min(Duration::from_secs(1)),
+        )
+    }
+
+    /// One host wake can service several subsystems. Only cooperative work observes
+    /// this deadline; a timeline action always runs through its synchronous effects.
+    pub fn tick_with_deadline(
+        &mut self,
+        dt: FloatDuration,
+        deadline: Instant,
+    ) -> Result<(), ruffle_render::error::RenderFailure> {
         self.check_render_health()?;
+        self.tick_deadline = (self.playback.sample_time.is_none()
+            && self.playback.rate == crate::playback::PlaybackRate::Normal)
+            .then_some(deadline);
+        self.gc_serviced_this_tick = false;
         self.tick_inner(dt);
+        self.tick_deadline = None;
         self.check_render_health()
     }
 
@@ -859,6 +880,8 @@ impl Player {
             } else {
                 0
             }
+        } else if self.tick_deadline.is_some() {
+            self.max_frames_per_tick().min(2)
         } else {
             self.max_frames_per_tick()
         };
@@ -866,6 +889,9 @@ impl Player {
 
         while frame < max_frames_per_tick && self.frame_accumulator + tolerance >= frame_duration {
             let timer = Instant::now();
+            if frame != 0 && self.tick_deadline.is_some_and(|end| timer >= end) {
+                break;
+            }
             self.run_frame();
             self.playback.wall_frame_due = false;
             let elapsed = timer.elapsed().as_millis() as f64;
@@ -902,7 +928,7 @@ impl Player {
 
         // Sanity: If we had too many frames to tick, just reset the accumulator
         // to prevent running at turbo speed.
-        if self.frame_accumulator >= frame_duration {
+        if self.tick_deadline.is_none() && self.frame_accumulator >= frame_duration {
             ruffle_render::profile::work(|w| {
                 w.discarded_frame_debt_us += (self.frame_accumulator.as_millis() * 1000.0) as u64
             });
@@ -1317,6 +1343,11 @@ impl Player {
 
     pub fn gc_object_count(&self) -> usize {
         self.gc_arena.borrow().metrics().total_gc_count()
+    }
+
+    /// Request collection at the next ordinary post-update safe point.
+    pub fn request_full_gc(&mut self) {
+        self.full_gc_requested = true;
     }
 
     pub fn needs_render(&self) -> bool {
@@ -2459,6 +2490,9 @@ impl Player {
         }
         let frame_time = self.frame_time(750_000_000.0);
         let frame_time = Duration::from_nanos(frame_time as u64);
+        let frame_time = self.tick_deadline.map_or(frame_time, |end| {
+            frame_time.min(end.saturating_duration_since(Instant::now()))
+        });
         let (mut execution_limit, may_execute_while_streaming) = match self.load_behavior {
             LoadBehavior::Streaming => (
                 ExecutionLimit::with_max_ops_and_time(10000, frame_time),
@@ -3011,7 +3045,13 @@ impl Player {
             )
         });
         let (external, pressure, emergency) = self.gc_memory.scope().gc_pressure();
-        if emergency {
+        let requested = std::mem::take(&mut self.full_gc_requested);
+        if emergency || requested {
+            // An explicit checkpoint must also reclaim objects that stopped being
+            // reachable after the current marking pass (even during an emergency).
+            if requested && arena.collection_phase() != gc_arena::arena::CollectionPhase::Sleeping {
+                arena.finish_cycle();
+            }
             arena.finish_cycle();
             self.external_gc = ExternalGcPacing {
                 observed_bytes: external,
@@ -3021,21 +3061,27 @@ impl Player {
             self.external_gc
                 .schedule(arena.metrics(), external, pressure.level);
             let debt = arena.metrics().allocation_debt();
-            if pressure.level >= ruffle_memory::PressureLevel::High
-                || debt >= arena.metrics().total_gc_count() as f64
-            {
-                // A heap-sized backlog (including a forced collection) needs immediate service.
+            if pressure.level >= ruffle_memory::PressureLevel::High {
                 arena.collect_debt();
             } else if debt > 0.0 {
+                // A large object backlog is common during animation. Increase service
+                // gradually without turning an ordinary sweep into a full-heap pause.
+                let base = if pressure.level == ruffle_memory::PressureLevel::Moderate {
+                    400
+                } else {
+                    200
+                };
+                let heap = arena.metrics().total_gc_count().max(1) as f64;
+                let backlog = ((debt - heap) / heap).clamp(0.0, 1.0);
+                let budget = Duration::from_micros(base + (1_300.0 * backlog) as u64);
                 let started = Instant::now();
-                let budget = Duration::from_micros(
-                    if pressure.level == ruffle_memory::PressureLevel::Moderate {
-                        400
-                    } else {
-                        200
-                    },
-                );
-                arena.collect_debt_until(|| started.elapsed() >= budget);
+                let deadline = self
+                    .tick_deadline
+                    .map_or(started + budget, |end| end.min(started + budget));
+                if started < deadline || !self.gc_serviced_this_tick {
+                    arena.collect_debt_until(|| Instant::now() >= deadline);
+                    self.gc_serviced_this_tick = true;
+                }
             }
         }
         self.gc_memory
@@ -3688,6 +3734,9 @@ impl PlayerBuilder {
             Mutex::new(Player {
                 gc_memory: scope.track(ruffle_memory::MemoryKind::GcHeap, 0),
                 external_gc: ExternalGcPacing::default(),
+                full_gc_requested: false,
+                tick_deadline: None,
+                gc_serviced_this_tick: false,
                 render_epoch: 0,
                 snapshots: Default::default(),
                 // Backends
@@ -3977,11 +4026,86 @@ mod tests {
         player.update(|_| {});
         assert!(player.gc_arena.borrow().metrics().allocation_debt() < initial);
 
-        player.update(|context| {
-            let metrics = context.gc().metrics();
-            metrics.adjust_debt(metrics.total_gc_count() as f64 * 4.0 + 1024.0);
-        });
+        player.request_full_gc();
+        player.update(|_| {});
         assert_eq!(player.gc_arena.borrow().metrics().allocation_debt(), 0.0);
+    }
+
+    #[test]
+    fn explicit_gc_rechecks_objects_marked_before_a_critical_pressure_hint() {
+        use gc_arena::{Gc, GcWeak};
+        let manager = ruffle_memory::MemoryManager::new(256 << 20);
+        let session = PlayerBuilder::new()
+            .with_memory_manager(manager.clone())
+            .build();
+        let mut player = session.lock().unwrap();
+        player.gc_arena.borrow_mut().finish_cycle();
+        let (strong, weak) = player.mutate_with_update_context(|c| {
+            let gc = c.gc();
+            let value = Gc::new(gc, 42_u32);
+            (
+                c.dynamic_root.stash::<Rootable![u32]>(gc, value),
+                c.dynamic_root
+                    .stash::<Rootable![GcWeak<'_, u32>]>(gc, Gc::new(gc, Gc::downgrade(value))),
+            )
+        });
+        assert!(player.gc_arena.borrow_mut().finish_marking().is_some());
+        drop(strong);
+        manager.notify_pressure(ruffle_memory::PressureLevel::Critical);
+        player.request_full_gc();
+        player.update(|_| {});
+        player.mutate_with_update_context(|c| {
+            assert!(c.dynamic_root.fetch(&weak).upgrade(c.gc()).is_none());
+        });
+    }
+
+    #[test]
+    fn late_realtime_tick_keeps_every_authored_frame_due() {
+        let session = PlayerBuilder::new().with_frame_rate(Some(60.0)).build();
+        let mut player = session.lock().unwrap();
+        player.set_is_playing(true);
+        let frame = player.frame_duration();
+        let six = FloatDuration::from_millis(frame.as_millis() * 6.0 + 0.01);
+        player.tick(six).unwrap();
+        assert!(
+            player.frame_accumulator >= FloatDuration::from_millis(frame.as_millis() * 3.99),
+            "one overdue tick consumed or discarded more than two frames: {:?}",
+            player.frame_accumulator
+        );
+        for _ in 0..6 {
+            player.tick(FloatDuration::ZERO).unwrap();
+        }
+        assert!(player.frame_accumulator < frame);
+    }
+
+    #[test]
+    fn ordinary_heap_sized_gc_debt_is_paid_in_slices() {
+        let session = PlayerBuilder::new().build();
+        let mut player = session.lock().unwrap();
+        player.gc_arena.borrow_mut().finish_cycle();
+        player.mutate_with_update_context(|context| {
+            for _ in 0..100_000 {
+                gc_arena::Gc::new(context.gc(), 42_u32);
+            }
+            let metrics = context.gc().metrics();
+            // Replay the debt/object ratio observed just before the long sweep.
+            metrics
+                .adjust_debt(metrics.total_gc_count() as f64 + 100.0 - metrics.allocation_debt());
+        });
+        let initial = player.gc_arena.borrow().metrics().allocation_debt();
+        player.update(|_| {});
+        let remaining = player.gc_arena.borrow().metrics().allocation_debt();
+        assert!(
+            remaining > 0.0 && remaining < initial,
+            "{initial} -> {remaining}"
+        );
+        for _ in 0..10_000 {
+            player.update(|_| {});
+            if player.gc_arena.borrow().metrics().allocation_debt() == 0.0 {
+                return;
+            }
+        }
+        panic!("incremental collection failed to settle the backlog");
     }
 
     #[test]

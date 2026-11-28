@@ -124,9 +124,12 @@ pub enum NativePhase {
     CommandPreparation,
     StageCacheEncode,
     StageSnapshotCapture,
+    SubmissionFenceWait,
+    ReclaimWait,
+    ReadbackWait,
 }
 impl NativePhase {
-    pub const NAMES: [&'static str; 10] = [
+    pub const NAMES: [&'static str; 13] = [
         "encoderFinish",
         "submitLock",
         "queueSubmit",
@@ -137,6 +140,9 @@ impl NativePhase {
         "commandPreparation",
         "stageCacheEncode",
         "stageSnapshotCapture",
+        "submissionFenceWait",
+        "reclaimWait",
+        "readbackWait",
     ];
 }
 
@@ -173,6 +179,31 @@ impl Counters {
     }
 }
 
+/// Optional wall-clock spans on the current renderer/VM thread. Aggregated timing
+/// remains available even when there is no targeted long-frame capture.
+pub type SpanObserver = Box<dyn Fn(&'static str, Instant, Instant)>;
+thread_local! {
+    static SPAN_OBSERVER: RefCell<Option<SpanObserver>> = const { RefCell::new(None) };
+}
+pub struct SpanScope(Option<SpanObserver>);
+pub fn observe_spans(observer: SpanObserver) -> SpanScope {
+    SpanScope(SPAN_OBSERVER.replace(Some(observer)))
+}
+impl Drop for SpanScope {
+    fn drop(&mut self) {
+        SPAN_OBSERVER.set(self.0.take());
+    }
+}
+fn report_span(name: &'static str, start: Instant, end: Instant) {
+    if (end - start).as_micros() >= 500 {
+        SPAN_OBSERVER.with_borrow(|slot| {
+            if let Some(observer) = slot {
+                observer(name, start, end);
+            }
+        });
+    }
+}
+
 pub struct NativeTimer(Option<(RenderMetrics, NativePhase, Instant)>);
 pub fn native_time(phase: NativePhase) -> NativeTimer {
     NativeTimer(CURRENT.with_borrow(|m| m.clone().map(|m| (m, phase, Instant::now()))))
@@ -182,10 +213,13 @@ impl Drop for NativeTimer {
         if let Some((metrics, phase, start)) = &self.0 {
             let mut counters = metrics.0.borrow_mut();
             let timing = &mut counters.native_timings[*phase as usize];
-            let nanos = start.elapsed().as_nanos() as u64;
+            let end = Instant::now();
+            let nanos = (end - *start).as_nanos() as u64;
             timing.samples += 1;
             timing.nanos += nanos;
             timing.max_nanos = timing.max_nanos.max(nanos);
+            drop(counters);
+            report_span(NativePhase::NAMES[*phase as usize], *start, end);
         }
     }
 }
@@ -435,6 +469,11 @@ impl Drop for Scope {
     }
 }
 impl RenderMetrics {
+    /// Serial used by the stage timestamp query at the last confirmed submission.
+    pub fn submitted_stages(&self) -> u64 {
+        self.0.borrow().stage_submissions
+    }
+
     /// Completed movie frames since profiling started, including frames with no stage submission.
     pub fn logical_frames(&self) -> u64 {
         self.0.borrow().logical_frames
@@ -635,7 +674,9 @@ pub fn time(phase: Phase) -> Timer {
 impl Drop for Timer {
     fn drop(&mut self) {
         if let Some((m, p, s)) = &self.0 {
-            m.record(*p, s.elapsed().as_nanos() as u64);
+            let end = Instant::now();
+            m.record(*p, (end - *s).as_nanos() as u64);
+            report_span(Phase::NAMES[*p as usize], *s, end);
         }
     }
 }

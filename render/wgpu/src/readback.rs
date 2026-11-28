@@ -68,6 +68,8 @@ impl ReadbackBuffer {
                 "readback buffer belongs to another device",
             ));
         }
+        let _wait =
+            ruffle_render::profile::native_time(ruffle_render::profile::NativePhase::ReadbackWait);
         if let Some(index) = dependency {
             device
                 .poll(wgpu::PollType::Wait {
@@ -84,6 +86,7 @@ impl ReadbackBuffer {
             default(MAP_TIMEOUT) => return Err(RenderFailure::new(RenderFailureKind::Timeout, "readback map callback timed out")),
         };
         runtime.check_health()?;
+        drop(_wait);
         mapped.read(dimensions, read)
     }
 }

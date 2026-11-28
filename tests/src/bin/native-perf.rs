@@ -498,16 +498,8 @@ fn main() -> Result<()> {
                 .is_some_and(|interval| (frame - opt.warmup + 1) % interval == 0)
         {
             let mut player = runner.player().lock().unwrap();
-            Some(player.mutate_with_update_context(|context| {
-                let gc = context.gc().metrics();
-                let count = gc.total_gc_count();
-                // With Player's normal pacing, all work per object is below one
-                // unit. This pays the current partial cycle, the sleep threshold,
-                // and a complete cycle in the upcoming normal Player::update.
-                // No extra VM update or production-only cleanup API is needed.
-                gc.adjust_debt(count as f64 * 4.0 + 1024.0);
-                count
-            }))
+            player.request_full_gc();
+            Some(player.gc_object_count())
         } else {
             None
         };

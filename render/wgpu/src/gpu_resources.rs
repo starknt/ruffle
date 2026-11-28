@@ -862,6 +862,8 @@ impl Device {
                 "GPU reclamation timed out",
             ));
         }
+        let _wait =
+            ruffle_render::profile::native_time(ruffle_render::profile::NativePhase::ReclaimWait);
         // No submission gate, cache mutex, or shared UI lock is held while polling.
         self.raw()
             .poll(wgpu::PollType::Wait {
@@ -931,6 +933,9 @@ impl Device {
                 "GPU submission limit wait timed out",
             ));
         }
+        let _wait = ruffle_render::profile::native_time(
+            ruffle_render::profile::NativePhase::SubmissionFenceWait,
+        );
         self.raw()
             .poll(wgpu::PollType::Wait {
                 submission_index: oldest,
