@@ -100,6 +100,18 @@ regional reads with GPU gathering. The Aola capture profile records
 `renderWork.bitmap_grid_dispatches` per frame. Exclude the first two frames
 when comparing steady scan times, and compare the decoded RGBA for every frame.
 
+The Aola shared stage enables this gather by default on the tested Linux Vulkan
+Radeon 780M and RTX 5060 Laptop PCI IDs when the device grants the required
+limits. The former uses segmented immutable bitmap residency and draw
+writeback, the latter LRU and transfer writeback. The standalone renderer used
+by `native-perf` takes the explicit settings above. On either host
+`RUFFLE_BITMAP_GRID=0`, `RUFFLE_BITMAP_RESIDENCY=lru` and
+`RUFFLE_FILTER_CACHE_TRANSFER=0` select the original paths independently.
+
+`static_tree`, `translated_tree` and `dirty_1_percent` contain 50 groups of
+40 identical rectangles. The translation case moves only the root by one
+pixel. The partial-update case moves 20 children per frame.
+
 `nativeNs.preparation` measures owner-thread CPU preparation and joining, excluding
 GPU publication; it does not sum worker durations. `nativeResources` reports the
 shared device's logical states, resource classes, retry/failure and worker counts.

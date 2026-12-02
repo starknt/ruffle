@@ -1,4 +1,5 @@
 use crate::buffer_builder::BufferBuilder;
+use crate::capabilities::AdapterProfile;
 use crate::filters::{FilterVertex, Filters};
 use crate::layouts::BindLayouts;
 use crate::shaders::Shaders;
@@ -14,6 +15,17 @@ pub(crate) enum FilterCacheWriteback {
     Draw,
     Transfer,
     FilterOutput,
+}
+
+impl FilterCacheWriteback {
+    pub(crate) fn select(profile: AdapterProfile, setting: Option<&std::ffi::OsStr>) -> Self {
+        match setting {
+            None if profile == AdapterProfile::Rtx5060Laptop => Self::Transfer,
+            Some(v) if v == "1" => Self::Transfer,
+            Some(v) if v == "direct" => Self::FilterOutput,
+            _ => Self::Draw,
+        }
+    }
 }
 
 pub struct Descriptors {
@@ -62,6 +74,10 @@ impl Debug for Descriptors {
 }
 
 impl Descriptors {
+    pub fn bitmap_grid_enabled(&self) -> bool {
+        self.bitmap_grid_enabled
+    }
+
     pub fn bitmap_residency_name(&self) -> &'static str {
         self.bitmap_residency_policy.name()
     }
@@ -109,7 +125,7 @@ impl Descriptors {
         runtime: crate::gpu_runtime::GpuRuntime,
     ) -> Result<Self, crate::gpu_runtime::RenderFailure> {
         let device = crate::gpu_resources::Device::new(device, queue, runtime);
-        Self::with_device(instance, adapter, device)
+        Self::with_profile(instance, adapter, device, AdapterProfile::Standard)
     }
 
     /// Reuse the native factory and weak resource index across shared host targets.
@@ -117,6 +133,16 @@ impl Descriptors {
         instance: wgpu::Instance,
         adapter: wgpu::Adapter,
         device: crate::gpu_resources::Device,
+    ) -> Result<Self, crate::gpu_runtime::RenderFailure> {
+        let profile = AdapterProfile::for_adapter(&adapter.get_info());
+        Self::with_profile(instance, adapter, device, profile)
+    }
+
+    fn with_profile(
+        instance: wgpu::Instance,
+        adapter: wgpu::Adapter,
+        device: crate::gpu_resources::Device,
+        profile: AdapterProfile,
     ) -> Result<Self, crate::gpu_runtime::RenderFailure> {
         let runtime = device.runtime().clone();
         runtime.check_health()?;
@@ -154,7 +180,9 @@ impl Descriptors {
             pbj_programs: Default::default(),
             _progress: runtime.progress_owner(&device)?,
             bitmap_draw: crate::capabilities::BitmapDraw::granted(&adapter, &device),
-            bitmap_grid_enabled: crate::capabilities::bitmap_grid_requested(&adapter, &limits),
+            bitmap_grid_enabled: crate::capabilities::bitmap_grid_requested(
+                &adapter, &limits, profile,
+            ),
             bitmap_grid_pipeline: Default::default(),
             bitmap_indirect: Default::default(),
             bitmap_batches,
@@ -172,12 +200,14 @@ impl Descriptors {
             capabilities,
             compute_filters: capabilities.compute_rgba8
                 && crate::capabilities::compute_filters_requested(),
-            bitmap_residency_policy: crate::bitmap_residency::ResidencyPolicy::requested(),
-            filter_cache_writeback: match std::env::var("RUFFLE_FILTER_CACHE_TRANSFER").as_deref() {
-                Ok("1") => FilterCacheWriteback::Transfer,
-                Ok("direct") => FilterCacheWriteback::FilterOutput,
-                _ => FilterCacheWriteback::Draw,
-            },
+            bitmap_residency_policy: crate::bitmap_residency::ResidencyPolicy::select(
+                profile,
+                std::env::var_os("RUFFLE_BITMAP_RESIDENCY").as_deref(),
+            ),
+            filter_cache_writeback: FilterCacheWriteback::select(
+                profile,
+                std::env::var_os("RUFFLE_FILTER_CACHE_TRANSFER").as_deref(),
+            ),
             backend,
             queue,
             bitmap_samplers,

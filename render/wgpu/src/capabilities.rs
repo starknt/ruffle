@@ -1,8 +1,44 @@
 //! Native device negotiation and the features actually available to a render path.
+use std::ffi::OsStr;
 use wgpu::{
     Adapter, Device, DownlevelFlags, Features, Limits, TextureFormat, TextureFormatFeatures,
     TextureUsages,
 };
+
+/// Adapter-specific defaults verified by native playback. Explicit settings
+/// can select a different path, subject to the device's actual capabilities.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AdapterProfile {
+    Standard,
+    Radeon780M,
+    Rtx5060Laptop,
+}
+
+impl AdapterProfile {
+    pub fn for_adapter(info: &wgpu::AdapterInfo) -> Self {
+        Self::for_device(info.backend, info.device_type, info.vendor, info.device)
+    }
+
+    fn for_device(
+        backend: wgpu::Backend,
+        kind: wgpu::DeviceType,
+        vendor: u32,
+        device: u32,
+    ) -> Self {
+        if !cfg!(target_os = "linux") || backend != wgpu::Backend::Vulkan {
+            return Self::Standard;
+        }
+        match (vendor, device, kind) {
+            (0x1002, 0x1900, wgpu::DeviceType::IntegratedGpu) => Self::Radeon780M,
+            (0x10de, 0x2d59, wgpu::DeviceType::DiscreteGpu) => Self::Rtx5060Laptop,
+            _ => Self::Standard,
+        }
+    }
+
+    fn use_bitmap_grid(self, setting: Option<&OsStr>) -> bool {
+        setting.map_or(self != Self::Standard, |v| v == "1")
+    }
+}
 
 #[derive(Clone, Copy)]
 pub enum NativeGpuUse {
@@ -15,8 +51,12 @@ pub(crate) fn compute_filters_requested() -> bool {
 }
 
 /// The gather reads an unorm sampled texture and writes one packed storage buffer.
-pub(crate) fn bitmap_grid_requested(adapter: &Adapter, limits: &Limits) -> bool {
-    std::env::var_os("RUFFLE_BITMAP_GRID").is_some_and(|v| v == "1")
+pub(crate) fn bitmap_grid_requested(
+    adapter: &Adapter,
+    limits: &Limits,
+    profile: AdapterProfile,
+) -> bool {
+    profile.use_bitmap_grid(std::env::var_os("RUFFLE_BITMAP_GRID").as_deref())
         && adapter.get_info().backend == wgpu::Backend::Vulkan
         && adapter
             .get_downlevel_capabilities()
@@ -148,7 +188,11 @@ pub fn device_descriptor(
             baseline.max_uniform_buffer_binding_size = available.max_uniform_buffer_binding_size;
             baseline.max_inter_stage_shader_variables = available.max_inter_stage_shader_variables;
             baseline.max_color_attachments = 4.min(available.max_color_attachments);
-            if bitmap_grid_requested(adapter, &available) {
+            if bitmap_grid_requested(
+                adapter,
+                &available,
+                AdapterProfile::for_adapter(&adapter.get_info()),
+            ) {
                 baseline.max_storage_buffers_per_shader_stage =
                     baseline.max_storage_buffers_per_shader_stage.max(1);
                 baseline.max_storage_buffer_binding_size =
@@ -314,6 +358,94 @@ impl NativeCapabilities {
             subgroups: features.contains(Features::SUBGROUP),
             pipeline_cache: features.contains(Features::PIPELINE_CACHE),
         }
+    }
+}
+
+#[cfg(test)]
+mod adapter_profile_tests {
+    use super::AdapterProfile;
+    use crate::bitmap_residency::ResidencyPolicy;
+    use crate::descriptors::FilterCacheWriteback;
+    use wgpu::{Backend, DeviceType};
+
+    #[test]
+    fn automatic_paths_require_the_tested_backend_and_device() {
+        use AdapterProfile::*;
+        let profile = |backend, kind, vendor, device| {
+            AdapterProfile::for_device(backend, kind, vendor, device)
+        };
+        assert_eq!(
+            profile(Backend::Vulkan, DeviceType::Cpu, 0x1002, 0x1900),
+            Standard
+        );
+        assert_eq!(
+            profile(Backend::Gl, DeviceType::IntegratedGpu, 0x1002, 0x1900),
+            Standard
+        );
+        assert_eq!(
+            profile(Backend::Vulkan, DeviceType::DiscreteGpu, 0x10de, 0x2d58),
+            Standard
+        );
+        assert_eq!(
+            profile(Backend::Vulkan, DeviceType::IntegratedGpu, 0x1002, 0x1900),
+            if cfg!(target_os = "linux") {
+                Radeon780M
+            } else {
+                Standard
+            }
+        );
+        assert_eq!(
+            profile(Backend::Vulkan, DeviceType::DiscreteGpu, 0x10de, 0x2d59),
+            if cfg!(target_os = "linux") {
+                Rtx5060Laptop
+            } else {
+                Standard
+            }
+        );
+    }
+
+    #[test]
+    fn explicit_settings_take_precedence_on_each_adapter() {
+        for profile in [
+            AdapterProfile::Standard,
+            AdapterProfile::Radeon780M,
+            AdapterProfile::Rtx5060Laptop,
+        ] {
+            assert_eq!(
+                profile.use_bitmap_grid(None),
+                profile != AdapterProfile::Standard
+            );
+            assert!(!profile.use_bitmap_grid(Some("0".as_ref())));
+            assert!(profile.use_bitmap_grid(Some("1".as_ref())));
+            assert_eq!(
+                ResidencyPolicy::select(profile, Some("lru".as_ref())),
+                ResidencyPolicy::Lru
+            );
+            assert_eq!(
+                ResidencyPolicy::select(profile, Some("segmented".as_ref())),
+                ResidencyPolicy::Segmented
+            );
+            assert_eq!(
+                FilterCacheWriteback::select(profile, Some("0".as_ref())),
+                FilterCacheWriteback::Draw
+            );
+            assert_eq!(
+                FilterCacheWriteback::select(profile, Some("1".as_ref())),
+                FilterCacheWriteback::Transfer
+            );
+            assert_eq!(
+                FilterCacheWriteback::select(profile, Some("direct".as_ref())),
+                FilterCacheWriteback::FilterOutput
+            );
+        }
+        assert_eq!(
+            ResidencyPolicy::select(AdapterProfile::Standard, None),
+            ResidencyPolicy::Lru
+        );
+        assert_eq!(
+            FilterCacheWriteback::select(AdapterProfile::Standard, None),
+            FilterCacheWriteback::Draw
+        );
     }
 }
 

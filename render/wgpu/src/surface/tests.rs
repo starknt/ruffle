@@ -12,6 +12,53 @@ use swf::{BlendMode, Color, Twips};
 
 #[cfg(target_os = "linux")]
 #[test]
+#[ignore = "requires a measured Radeon 780M or RTX 5060 Laptop Vulkan adapter"]
+fn measured_vulkan_adapters_select_the_verified_defaults_without_overrides() {
+    for variable in [
+        "RUFFLE_BITMAP_GRID",
+        "RUFFLE_BITMAP_RESIDENCY",
+        "RUFFLE_FILTER_CACHE_TRANSFER",
+    ] {
+        assert!(
+            std::env::var_os(variable).is_none(),
+            "{variable} must be unset"
+        );
+    }
+    let standalone = gpu();
+    assert!(!standalone.bitmap_grid_enabled());
+    assert_eq!(standalone.filter_cache_writeback_name(), "draw");
+    assert_eq!(standalone.bitmap_residency_name(), "lru");
+    let info = standalone.adapter.get_info();
+    assert_eq!(info.backend, wgpu::Backend::Vulkan);
+    let expected = match (info.vendor, info.device, info.device_type) {
+        (0x1002, 0x1900, wgpu::DeviceType::IntegratedGpu) => ("draw", "segmented"),
+        (0x10de, 0x2d59, wgpu::DeviceType::DiscreteGpu) => ("transfer", "lru"),
+        _ => panic!(
+            "unsupported adapter for this acceptance test: {}",
+            info.name
+        ),
+    };
+    let descriptors = Descriptors::with_device(
+        standalone.wgpu_instance.clone(),
+        standalone.adapter.clone(),
+        standalone.device.clone(),
+    )
+    .unwrap();
+    assert!(
+        descriptors.bitmap_grid_enabled,
+        "verified grid default is disabled"
+    );
+    assert_eq!(
+        (
+            descriptors.filter_cache_writeback_name(),
+            descriptors.bitmap_residency_name()
+        ),
+        expected
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 #[ignore = "requires NVIDIA Vulkan; run with the validation layer and each pool trim mode"]
 fn retired_vulkan_pool_can_be_reclaimed_and_reused_while_another_encoder_is_active() {
     use std::time::{Duration, Instant};
@@ -5872,7 +5919,7 @@ fn bitmap_region_readback_does_not_capture_unrequested_rows() {
 }
 
 #[test]
-#[ignore = "requires a Vulkan adapter with RUFFLE_BITMAP_GRID=1"]
+#[ignore = "requires a Vulkan adapter with the bitmap grid path enabled"]
 fn bitmap_grid_reads_exact_rgba_and_checks_budget_device_and_session() {
     use crate::gpu_runtime::{RenderFailureKind, ResourceKind};
     use ruffle_render::bitmap::{Bitmap, BitmapFormat, PixelGrid};

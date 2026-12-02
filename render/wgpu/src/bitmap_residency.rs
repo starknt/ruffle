@@ -1,5 +1,6 @@
 //! Reconstructible native uploads. Only concrete native storage crosses a
 //! reclamation boundary; public bitmap/GC handle traits remain thread confined.
+use crate::capabilities::AdapterProfile;
 use crate::resource_scheduler::{
     CacheTicket, EvictionOrder, Reclaim, ReclaimClass, ResourceScheduler,
 };
@@ -20,9 +21,10 @@ pub(crate) enum ResidencyPolicy {
 }
 
 impl ResidencyPolicy {
-    pub(crate) fn requested() -> Self {
-        match std::env::var("RUFFLE_BITMAP_RESIDENCY").as_deref() {
-            Ok("segmented") => Self::Segmented,
+    pub(crate) fn select(profile: AdapterProfile, setting: Option<&std::ffi::OsStr>) -> Self {
+        match setting {
+            None if profile == AdapterProfile::Radeon780M => Self::Segmented,
+            Some(v) if v == "segmented" => Self::Segmented,
             _ => Self::Lru,
         }
     }
