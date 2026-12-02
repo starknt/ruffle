@@ -187,6 +187,15 @@ fn trial_for_test(
         let mut runner = memory
             .shared()
             .enter(|| test.create_test_runner(env.as_ref()))?;
+        if std::env::var_os("RUFFLE_TEST_MOUSE_PICK_CACHE").as_deref()
+            == Some(std::ffi::OsStr::new("1"))
+        {
+            runner
+                .player()
+                .lock()
+                .unwrap()
+                .set_mouse_pick_mask_cache(true);
+        }
 
         loop {
             match runner.tick()? {

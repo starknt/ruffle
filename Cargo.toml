@@ -1,10 +1,10 @@
 [workspace]
 members = [
+    "scheduler",
     "memory",
     "core",
     "core/macros",
     "core/build_playerglobal",
-    "desktop",
     "swf",
     "flv",
     "wstr",
@@ -37,7 +37,7 @@ members = [
     "tools/stub-report",
 ]
 exclude = ["render/wgpu/vendor/wgpu-hal", "vendor/gc-arena"]
-default-members = ["desktop"]
+default-members = ["core", "render/wgpu"]
 resolver = "2"
 
 [workspace.package]
@@ -61,10 +61,7 @@ naga = { version = "30.0.1", features = ["wgsl-out"] }
 wgpu = { version = "30.0.1", default-features = false, features = ["std", "parking_lot", "vulkan", "dx12", "metal", "gles", "wgsl"] }
 egui = "0.36.1"
 egui_extras = { version = "0.36.1", default-features = false }
-egui-wgpu = { version = "0.36.1", default-features = false, features = ["macos-window-resize-jitter-fix"] }
-egui-winit = "0.36.1"
 clap = { version = "4.6.1", features = ["derive"] }
-clap_complete = "4.6"
 cpal = "0.16.0"
 anyhow = "1.0"
 gc-arena = { path = "vendor/gc-arena", version = "0.7.0", features = ["enum-map", "hashbrown", "indexmap", "slotmap", "smallvec"] }
@@ -88,7 +85,6 @@ quick-xml = "0.37.5"
 regress = { git = "https://github.com/ruffle-rs/regras3", rev = "6d48179d6bd448f2cc66b76352c9f048dde968d1" }
 walkdir = "2.5.0"
 tokio = "1.52.3"
-rfd = { version = "0.17.2", default-features = false, features = ["wayland", "xdg-portal"] }
 memmap2 = "0.9.10"
 libtest-mimic = "0.8.2"
 regex = "1.12.3"
@@ -157,6 +153,11 @@ panic = "unwind"
 
 [profile.release]
 panic = "abort"
+
+[profile.profiling]
+inherits = "release"
+debug = "line-tables-only"
+strip = "none"
 
 [profile.dist]
 inherits = "release"

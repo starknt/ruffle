@@ -52,7 +52,18 @@ impl PartialEq for BitmapHandle {
     }
 }
 
+/// Identity of immutable pixels decoded from a movie symbol.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct BitmapSymbol {
+    pub id: ruffle_memory::SymbolId,
+    pub content: ruffle_memory::ContentId,
+}
+
 pub trait BitmapHandleImpl: Any + Debug {
+    /// The previous weak view identifies the exact superseded allocation. Backends
+    /// may use it for profiling, without keeping the bitmap or movie alive.
+    fn trace_symbol_view(&self, _symbol: BitmapSymbol, _previous: Option<usize>) {}
+
     /// Maximum storage pinned by retaining this handle in a stage command block.
     /// Reclaimable filter targets and handles with unknown storage stay live.
     fn retained_bytes(&self) -> Option<usize> {
@@ -623,6 +634,53 @@ pub struct PixelRegion {
     pub y_min: u32,
     pub x_max: u32,
     pub y_max: u32,
+}
+
+/// A bounded set of equally spaced texels packed in row-major order by a native renderer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PixelGrid {
+    origin: [u32; 2],
+    size: [u32; 2],
+    step: u32,
+}
+
+impl PixelGrid {
+    pub const MIN_SAMPLES: u32 = 256;
+
+    pub fn for_sample([x, y]: [u32; 2], width: u32, height: u32, step: u32) -> Option<Self> {
+        if !(2..=32).contains(&step) || x >= width || y >= height {
+            return None;
+        }
+        // At most 128² RGBA texels (64 KiB), independent of the source extent.
+        let span = 128 * step;
+        let origin = [x / span * span + x % step, y / span * span + y % step];
+        let size = [
+            (width - origin[0]).div_ceil(step).min(128),
+            (height - origin[1]).div_ceil(step).min(128),
+        ];
+        (size[0] * size[1] >= Self::MIN_SAMPLES).then_some(Self { origin, size, step })
+    }
+
+    pub fn contains(self, [x, y]: [u32; 2]) -> bool {
+        let (Some(dx), Some(dy)) = (x.checked_sub(self.origin[0]), y.checked_sub(self.origin[1]))
+        else {
+            return false;
+        };
+        dx.is_multiple_of(self.step)
+            && dy.is_multiple_of(self.step)
+            && dx / self.step < self.size[0]
+            && dy / self.step < self.size[1]
+    }
+
+    pub fn origin(self) -> [u32; 2] {
+        self.origin
+    }
+    pub fn size(self) -> [u32; 2] {
+        self.size
+    }
+    pub fn step(self) -> u32 {
+        self.step
+    }
 }
 
 impl PixelRegion {

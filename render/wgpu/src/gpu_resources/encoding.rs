@@ -228,10 +228,11 @@ impl CommandEncoder {
         callback: impl FnOnce(Result<(), wgpu::BufferAsyncError>) + Send + 'static,
     ) {
         self.raw
+            .immediate
             .map_buffer_on_submit(buffer, wgpu::MapMode::Read, ..size, callback);
     }
     pub fn on_submitted_work_done(&self, callback: impl FnOnce() + Send + 'static) {
-        self.raw.on_submitted_work_done(callback);
+        self.raw.immediate.on_submitted_work_done(callback);
     }
     pub fn resolve_query_set(
         &mut self,
@@ -301,7 +302,7 @@ struct PassState {
 pub struct RenderPass<'a> {
     statistics: bool,
     coverage: Option<&'a mut diagnostics::Pending>,
-    raw: wgpu::RenderPass<'a>,
+    raw: deferred::Raster<'a>,
     uses: Uses<'a>,
     state: PassState,
     changes: StateChanges,
@@ -515,7 +516,7 @@ impl RenderPass<'_> {
 }
 
 pub struct ComputePass<'a> {
-    raw: wgpu::ComputePass<'a>,
+    raw: deferred::Compute<'a>,
     uses: Uses<'a>,
 }
 impl ComputePass<'_> {
@@ -529,7 +530,7 @@ impl ComputePass<'_> {
         self.uses.retain(pipeline);
         self.uses.retain(bindings);
         self.raw.set_pipeline(pipeline);
-        self.raw.set_bind_group(0, bindings, &[]);
+        self.raw.set_bind_group(0, Some(bindings), &[]);
         if (self.uses.device.pipeline_profile().is_some() || self.uses.device.history().is_some())
             && let Ok(o) = self.uses.device.lookup_object(pipeline)
         {

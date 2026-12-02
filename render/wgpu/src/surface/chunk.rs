@@ -144,8 +144,27 @@ impl DrawCommand {
             | Self::RenderAlphaMask { draw_offsets, .. } => draw_offsets,
             Self::SetMask(_) => return false,
         };
-        self.offsets_mut()
-            .is_some_and(|current| current.try_merge(offsets, primitive_size))
+        let Some(current) = self.offsets_mut() else {
+            return false;
+        };
+        if current.try_merge(offsets, primitive_size) {
+            return true;
+        }
+        // CustomPosUvQuad is the only draw with chunk-local (None) vertices.
+        // Count just adjacent bitmap instances where the UV geometry alone differs.
+        ruffle_render::profile::work(|w| {
+            if matches!(key, BatchKey::Texture(_, _, false))
+                && current.vertex_buffer.is_none()
+                && offsets.vertex_buffer.is_none()
+                && current.index_buffer == offsets.index_buffer
+                && current.indices == offsets.indices
+                && current.vertices != offsets.vertices
+                && current.instances.end == offsets.instances.start
+            {
+                w.bitmap_split_uv_range += 1;
+            }
+        });
+        false
     }
 }
 

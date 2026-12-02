@@ -3,6 +3,48 @@ use crate::gpu_runtime::{GpuBudgetConfig, ResourceKind};
 
 mod staging_pressure;
 
+#[test]
+#[ignore = "requires a Vulkan adapter"]
+fn last_wrapper_removes_only_its_own_resource_index_entry() {
+    #[derive(PartialEq, Eq)]
+    struct Colliding(u8);
+
+    impl Hash for Colliding {
+        fn hash<H: Hasher>(&self, state: &mut H) {
+            0u8.hash(state);
+        }
+    }
+
+    let device = device(4096);
+    let wrap = |n| {
+        let lease = device
+            .runtime()
+            .reserve(ResourceKind::Buffer, device.1, 1)
+            .unwrap()
+            .commit(&[])
+            .unwrap();
+        device.wrap(Colliding(n), lease)
+    };
+    let first = wrap(1);
+    let second = wrap(2);
+    let key = object_key(first.raw());
+    let alias = first.clone();
+    drop(first);
+    assert_eq!(
+        device.lookup(&Colliding(1)).unwrap().id(),
+        alias.lease().id()
+    );
+    drop(alias);
+    assert_eq!(device.0.inner().index.lock().unwrap()[&key].len(), 1);
+    assert!(device.lookup(&Colliding(1)).is_err());
+    assert_eq!(
+        device.lookup(&Colliding(2)).unwrap().id(),
+        second.lease().id()
+    );
+    drop(second);
+    assert!(!device.0.inner().index.lock().unwrap().contains_key(&key));
+}
+
 pub(super) fn device(limit: u64) -> Device {
     device_with_staging_budget(limit, 64 * 1024 * 1024)
 }
@@ -739,6 +781,42 @@ fn native_allocation_reclaims_idle_storage_before_exceeding_the_budget() {
     assert_eq!(device.runtime().stats().total_bytes, 768);
     assert!(budget.take(pool, |_: &Buffer| Some(())).is_none());
     drop((live, next));
+    assert_eq!(device.runtime().stats().total_bytes, 0);
+}
+
+#[test]
+#[ignore = "requires a Vulkan adapter"]
+fn soft_reclamation_retries_after_the_last_fence_without_an_allocation() {
+    let original = device(4096);
+    let mut config = original.runtime().config();
+    config.soft_limit = 128;
+    let device = Device::new(
+        original.raw().clone(),
+        original.queue().raw().clone(),
+        GpuRuntime::new(config).unwrap(),
+    );
+    let reclaim = device.paced_reclamation();
+    let live = device
+        .create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: 512,
+            usage: wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        })
+        .unwrap();
+    let uses = RecordedUses::from_roots(std::iter::once(live.lease()));
+    let fence = device
+        .runtime()
+        .register_recorded_submission(&uses)
+        .unwrap();
+    assert!(reclaim.pending());
+    assert!(!reclaim.step());
+    device.runtime().complete_submission(fence);
+    let pool = crate::idle_pool::Budget::with_runtime(device.runtime());
+    pool.put(pool.key(), 0, 512, live);
+    assert!(reclaim.pending());
+    assert!(reclaim.step());
+    drop(uses);
     assert_eq!(device.runtime().stats().total_bytes, 0);
 }
 

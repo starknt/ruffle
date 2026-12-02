@@ -63,6 +63,7 @@ pub struct Node {
     children: RefCell<Option<children::Children>>,
     dense: Cell<bool>,
     live_until: Cell<u64>,
+    streaming_bitmaps: Cell<Option<Box<Transform>>>,
     pub(super) retry_recording: Cell<u64>,
     dirty_children: Cell<usize>,
     pub entry: RefCell<Option<Entry>>,

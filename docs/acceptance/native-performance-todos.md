@@ -18,7 +18,7 @@
 | ABC 与 SWF | 运行时用原始 ABC 中的区间索引字符串和方法体，写入器及现有调用方仍可读取独立所有权的数据。ZWS 将解码输出写入一个受头部长度约束的缓冲。 | [ABC 解析](../../swf/src/avm2/read.rs)、[SWF 解压](../../swf/src/read.rs) |
 | 时间轴、子项名、拖动 | 跳帧就地合并同一深度的放置指令，小列表内联，大列表按深度索引。按名查找缓存上次成功位置，更名和重排会使缓存失效。拖动时合并两个坐标轴的位置更新。 | [跳帧](../../core/src/display_object/movie_clip.rs)、[按名查找](../../core/src/display_object/container.rs)、[拖动](../../core/src/player.rs) |
 | 文本、曲线、位图与滤镜 | 用后续行的最小边界裁去不可见文本，兼容负行距。描边曲线先检查保守边界再求根。WGPU 保留 BGRA 传输格式，Stage3D 在已有 staging 行中换色。恒等颜色矩阵只在格式、区域和预乘像素条件成立时走直接复制。 | [文本裁剪](../../core/src/display_object/edit_text.rs)、[曲线](../../render/src/shape_utils.rs)、[WGPU 位图](../../render/wgpu/src/bitmap_recipe.rs)、[滤镜](../../render/wgpu/src/filters.rs) |
-| 桌面书签 | 文本编辑和异步选择交付一次变更，书签空闲重绘时省去位置描述符克隆。目录选择保留内容根目录。 | [书签](../../desktop/src/gui/dialogs/bookmarks_dialog.rs)、[路径输入](../../desktop/src/gui/widgets/path_or_url_field.rs) |
+| 桌面书签 | 文本编辑和异步选择交付一次变更，书签空闲重绘时省去位置描述符克隆。目录选择保留内容根目录。 | [书签](https://github.com/starknt/ruffle/blob/31d5085cac2e3ebb215ce1b916993e114c147bde/desktop/src/gui/dialogs/bookmarks_dialog.rs)、[路径输入](https://github.com/starknt/ruffle/blob/31d5085cac2e3ebb215ce1b916993e114c147bde/desktop/src/gui/widgets/path_or_url_field.rs) |
 
 ## 定向测量
 

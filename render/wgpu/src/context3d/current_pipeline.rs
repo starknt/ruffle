@@ -374,6 +374,7 @@ impl CurrentPipeline {
                 samples: self.sample_count,
             };
             if let Some(prepared) = self.reuse.then(|| self.cache.get(&key)).flatten() {
+                ruffle_render::profile::work(|w| w.stage3d_pipeline_hits += 1);
                 prepared
             } else {
                 let prepared = self.compile_pipeline(shaders, &key)?;
@@ -395,7 +396,11 @@ impl CurrentPipeline {
             {
                 group.clone()
             }
-            _ => self.bindings(descriptors, &prepared.bindings)?,
+            _ => {
+                let bindings = self.bindings(descriptors, &prepared.bindings)?;
+                ruffle_render::profile::work(|w| w.stage3d_binding_updates += 1);
+                bindings
+            }
         };
         self.active = Some((prepared, bindings));
         self.dirty.set(false);

@@ -5,6 +5,7 @@
 //! Encoders retain only resources referenced by actual commands and their
 //! dependency leases. Submission completion releases those exact use sets.
 mod coverage_shader;
+mod deferred;
 pub(crate) mod diagnostics;
 mod encoding;
 mod history;
@@ -135,6 +136,7 @@ pub type Sampler = Resource<wgpu::Sampler>;
 pub type QuerySet = Resource<wgpu::QuerySet>;
 
 type ObjectKey = (TypeId, u64);
+type ObjectIndex = FnvHashMap<ObjectKey, smallvec::SmallVec<[Weak<dyn Indexed>; 1]>>;
 type UseSet = FnvHashMap<ResourceId, ResourceLease>;
 
 /// A closed set of recorded resources, including every binding dependency.
@@ -198,10 +200,29 @@ struct Metadata {
     layout: OnceLock<Box<history::Layout>>,
 }
 struct Object<T> {
+    key: ObjectKey,
     metadata: OnceLock<Box<Metadata>>,
     raw: T,
     lease: ResourceLease,
     device: Device,
+}
+impl<T> Drop for Object<T> {
+    fn drop(&mut self) {
+        let mut index = self
+            .device
+            .0
+            .inner()
+            .index
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let std::collections::hash_map::Entry::Occupied(mut entry) = index.entry(self.key) {
+            let bucket = entry.get_mut();
+            bucket.retain(|weak| !std::ptr::addr_eq(weak.as_ptr(), self));
+            if bucket.is_empty() {
+                entry.remove();
+            }
+        }
+    }
 }
 impl<T: Any + Eq + Send + Sync> Indexed for Object<T> {
     fn layout(&self) -> Option<&history::Layout> {
@@ -301,6 +322,8 @@ impl<T: Hash> Hash for Resource<T> {
 }
 
 struct DeviceInner {
+    paced_owners: std::sync::atomic::AtomicUsize,
+    reclaim_requested: AtomicBool,
     decoded: OnceLock<Option<crate::pipeline_cache::decoded::Store>>,
     meshes: OnceLock<Option<Arc<crate::pipeline_cache::mesh::MeshCache>>>,
     diagnostics: Option<Arc<diagnostics::Diagnostics>>,
@@ -312,7 +335,7 @@ struct DeviceInner {
     runtime: GpuRuntime,
     pipeline_cache: OnceLock<PipelineCacheState>,
     pipeline_compile_stats: parking_lot::Mutex<(u64, u64)>,
-    index: Mutex<FnvHashMap<ObjectKey, Vec<Weak<dyn Indexed>>>>,
+    index: Mutex<ObjectIndex>,
     pending_writes: Mutex<UseSet>,
     upload_sealers: Mutex<Vec<Weak<dyn crate::frame_upload::SealUploads>>>,
     submission_gate: Mutex<()>,
@@ -393,6 +416,8 @@ impl Device {
     pub fn new(raw: wgpu::Device, queue: wgpu::Queue, runtime: GpuRuntime) -> Self {
         Self(
             Arc::new(DeviceInner {
+                paced_owners: Default::default(),
+                reclaim_requested: Default::default(),
                 diagnostics: diagnostics::Diagnostics::new(&raw),
                 pipeline_profile: Default::default(),
                 movie_session: Default::default(),
@@ -729,20 +754,25 @@ impl Device {
         &self,
         raw: &T,
     ) -> Result<Arc<dyn Indexed>, RenderFailure> {
-        let index = self
-            .0
-            .inner()
-            .index
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        index
-            .get(&object_key(raw))
-            .and_then(|bucket| {
-                bucket
-                    .iter()
-                    .filter_map(Weak::upgrade)
-                    .find(|object| object.matches(raw))
-            })
+        // A collision candidate can lose its last external reference during lookup.
+        // Release the index lock before dropping any upgraded candidates.
+        let candidates: smallvec::SmallVec<[_; 1]> = {
+            let index = self
+                .0
+                .inner()
+                .index
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            index
+                .get(&object_key(raw))
+                .into_iter()
+                .flatten()
+                .filter_map(Weak::upgrade)
+                .collect()
+        };
+        candidates
+            .into_iter()
+            .find(|object| object.matches(raw))
             .ok_or_else(|| {
                 RenderFailure::new(
                     RenderFailureKind::Validation,
@@ -753,26 +783,20 @@ impl Device {
     fn wrap<T: Any + Eq + Hash + Send + Sync>(&self, raw: T, lease: ResourceLease) -> Resource<T> {
         let key = object_key(&raw);
         let object = Arc::new(Object {
+            key,
             metadata: OnceLock::new(),
             raw,
             lease,
             device: self.clone(),
         });
-        let erased: Arc<dyn Indexed> = object.clone();
+        let weak = Arc::downgrade(&object);
         let mut index = self
             .0
             .inner()
             .index
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        // Stale weak entries must not form an unbounded second metadata cache.
-        if index.len() >= self.runtime().stats().resources.saturating_add(256) {
-            index.retain(|_, bucket| {
-                bucket.retain(|v| v.strong_count() > 0);
-                !bucket.is_empty()
-            });
-        }
-        index.entry(key).or_default().push(Arc::downgrade(&erased));
+        index.entry(key).or_default().push(weak);
         drop(index);
         Resource(object)
     }
@@ -830,17 +854,38 @@ impl Device {
         }
     }
 
-    fn reclaim_soft(&self, bytes: u64) {
+    /// The owning player services ordinary over-budget residency between ticks.
+    pub fn paced_reclamation(&self) -> PacedReclamation {
+        self.0.inner().paced_owners.fetch_add(1, Ordering::AcqRel);
+        PacedReclamation {
+            device: self.clone(),
+            blocked_at: std::cell::Cell::new(None),
+        }
+    }
+
+    fn evict_one(&self) -> bool {
         use crate::resource_scheduler::ReclaimClass;
         let scheduler = self.runtime().scheduler();
-        while self.runtime().stats().total_bytes.saturating_add(bytes)
-            > self.runtime().config().soft_limit
-            || self.runtime().pressure() >= ruffle_memory::PressureLevel::High
+        scheduler.evict_one(ReclaimClass::Idle)
+            || scheduler.evict_one(ReclaimClass::Cache)
+            || crate::shape_residency::evict_for_device(self.runtime().generation())
+    }
+
+    fn reclaim_soft(&self, bytes: u64) {
+        while self.runtime().pressure() >= ruffle_memory::PressureLevel::High
+            || self.runtime().stats().total_bytes.saturating_add(bytes)
+                > self.runtime().config().soft_limit
         {
-            if !scheduler.evict_one(ReclaimClass::Idle)
-                && !scheduler.evict_one(ReclaimClass::Cache)
-                && !crate::shape_residency::evict_for_device(self.runtime().generation())
+            if self.0.inner().paced_owners.load(Ordering::Acquire) != 0
+                && self.runtime().pressure() < ruffle_memory::PressureLevel::High
             {
+                self.0
+                    .inner()
+                    .reclaim_requested
+                    .store(true, Ordering::Release);
+                break;
+            }
+            if !self.evict_one() {
                 break;
             }
         }
@@ -852,7 +897,8 @@ impl Device {
         let deadline = Instant::now() + Duration::from_secs(2);
         // Wait through the oldest own submission first. Consumer completion on
         // the shared queue may still retain imported stage slots after that.
-        if self.runtime().stats().submitted > self.runtime().stats().completed {
+        let (submitted, completed) = self.runtime().submission_progress();
+        if submitted > completed {
             self.wait_for_oldest(deadline)?;
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
@@ -910,7 +956,7 @@ impl Device {
     }
     fn wait_for_oldest(&self, deadline: Instant) -> Result<(), RenderFailure> {
         self.runtime().check_health()?;
-        let completed = self.runtime().stats().completed;
+        let (_, completed) = self.runtime().submission_progress();
         let oldest = {
             let mut pending = self
                 .0
@@ -1094,7 +1140,7 @@ impl Device {
         let runtime = self.runtime();
         runtime.check_health()?;
         if runtime.pressure() >= ruffle_memory::PressureLevel::High
-            || runtime.stats().total_bytes.saturating_add(bytes) > runtime.config().soft_limit
+            || !runtime.optional_allocation_fits(bytes, 1)
         {
             return Ok(None);
         }
@@ -1114,9 +1160,16 @@ impl Device {
         desc: &wgpu::TextureDescriptor<'_>,
         kind: ResourceKind,
     ) -> Result<Texture, RenderFailure> {
-        self.create(kind, texture_storage_bytes(desc)?, &[], |device| {
-            Ok(device.create_texture(desc))
-        })
+        let bytes = texture_storage_bytes(desc)?;
+        self.create(kind, bytes, &[], |device| Ok(device.create_texture(desc)))
+            .inspect_err(|error| {
+                let (submitted, completed) = self.runtime().submission_progress();
+                tracing::warn!(target: "ruffle_gpu_allocation", owner = ?self.1, resource_kind = ?kind,
+                    failure = ?error.kind(), label = desc.label, width = desc.size.width,
+                    height = desc.size.height, layers = desc.size.depth_or_array_layers,
+                    samples = desc.sample_count, format = ?desc.format, usage = ?desc.usage,
+                    bytes, submitted, completed, "Required GPU texture allocation failed");
+            })
     }
     pub fn import_texture(
         &self,
@@ -1356,6 +1409,8 @@ impl Device {
             cache: desc.cache.or_else(|| self.pipeline_cache()),
             ..desc.clone()
         };
+        let stage3d_start = (family == Family::Stage3d && ruffle_render::profile::enabled())
+            .then(std::time::Instant::now);
         let pipeline = self.create(ResourceKind::Pipeline, 0, &dependencies, |device| {
             let create = || self.time_pipeline_creation(|| device.create_render_pipeline(&desc));
             Ok(match &profile {
@@ -1363,6 +1418,12 @@ impl Device {
                 _ => create(),
             })
         })?;
+        if let Some(start) = stage3d_start {
+            ruffle_render::profile::work(|w| {
+                w.stage3d_pipeline_creates += 1;
+                w.stage3d_pipeline_create_ns += start.elapsed().as_nanos() as u64;
+            });
+        }
         if let Some((key, v)) = profile {
             pipeline.set_profile(key, v);
         }
@@ -1460,7 +1521,7 @@ impl Device {
             recording.retain(&lease);
         }
         Ok(CommandEncoder {
-            raw,
+            raw: deferred::NativeEncoder::new(raw),
             uses,
             debug_groups: Vec::new(),
             diagnostics: Vec::new(),
@@ -1502,13 +1563,20 @@ impl TextureView {
 
 pub struct CommandEncoder {
     diagnostics: Vec<diagnostics::Pending>,
-    raw: wgpu::CommandEncoder,
+    raw: deferred::NativeEncoder,
     debug_groups: Vec<String>,
     bitmap_writes: Option<Arc<AtomicBool>>,
     uses: Arc<Mutex<Recording>>,
     device: Device,
 }
 impl CommandEncoder {
+    pub(crate) fn defer_passes(&mut self) {
+        self.raw.defer();
+    }
+    #[cfg(test)]
+    pub(crate) fn pending_render_passes(&self) -> usize {
+        self.raw.raster_count()
+    }
     /// Reserve this device's queue order before handing a stage to its executor.
     pub fn into_stage_work(self) -> Result<StageWork, RenderFailure> {
         let turn = self.device.queue().reserve_submission()?;
@@ -1523,6 +1591,15 @@ impl CommandEncoder {
         self.bitmap_writes
             .get_or_insert_with(Default::default)
             .clone()
+    }
+
+    /// Earlier writes in this encoder and writes already ordered on the queue are visible.
+    pub(crate) fn can_read_bitmap_write(&self, submitted: &Arc<AtomicBool>) -> bool {
+        submitted.load(Ordering::Acquire)
+            || self
+                .bitmap_writes
+                .as_ref()
+                .is_some_and(|own| Arc::ptr_eq(own, submitted))
     }
 
     pub fn transient_bytes(&self) -> u64 {
@@ -1555,6 +1632,9 @@ impl CommandEncoder {
         }
         let next = self.device.create_command_encoder(&Default::default())?;
         let mut previous = std::mem::replace(self, next);
+        if previous.raw.deferred() {
+            self.raw.defer();
+        }
         let groups = std::mem::take(&mut previous.debug_groups);
         for _ in &groups {
             previous.raw.pop_debug_group();
@@ -1568,8 +1648,9 @@ impl CommandEncoder {
         Ok(())
     }
     pub fn finish(mut self) -> Result<CommandBuffer, RenderFailure> {
+        self.raw.replay();
         for pass in self.diagnostics.drain(..) {
-            pass.finish(&self.device, &mut self.raw);
+            pass.finish(&self.device, &mut self.raw.immediate);
         }
         let (uses, pending, pipeline_uses) = {
             let mut recording = self
@@ -1583,7 +1664,7 @@ impl CommandEncoder {
             )
         };
         self.device.runtime().check_health()?;
-        let raw = self.device.scoped(|_| Ok(self.raw.finish()))?;
+        let raw = self.device.scoped(|_| Ok(self.raw.immediate.finish()))?;
         // Recording::retain already closes this set transitively.
         Ok(CommandBuffer {
             raw,
@@ -1594,6 +1675,59 @@ impl CommandEncoder {
         })
     }
 }
+/// Only idle, reclaimable cache entries are eligible. Hard allocation recovery
+/// still drains synchronously and retries the allocation exactly once.
+pub struct PacedReclamation {
+    device: Device,
+    blocked_at: std::cell::Cell<Option<u64>>,
+}
+
+impl PacedReclamation {
+    pub fn pending(&self) -> bool {
+        self.blocked_at.get().is_some()
+            || self
+                .device
+                .0
+                .inner()
+                .reclaim_requested
+                .load(Ordering::Acquire)
+    }
+
+    pub fn step(&self) -> bool {
+        let device = &self.device;
+        let requested = &device.0.inner().reclaim_requested;
+        let new_request = requested.swap(false, Ordering::AcqRel);
+        let blocked = self.blocked_at.get();
+        if !new_request && blocked.is_none() {
+            return false;
+        }
+        let stats = device.runtime().stats();
+        if stats.total_bytes <= device.runtime().config().soft_limit {
+            self.blocked_at.set(None);
+            return false;
+        }
+        if !new_request && blocked == Some(stats.completed) {
+            return false;
+        }
+        let evicted = device.evict_one();
+        self.blocked_at
+            .set((!evicted && stats.submitted > stats.completed).then_some(stats.completed));
+        if evicted {
+            requested.store(true, Ordering::Release);
+        }
+        evicted
+    }
+}
+impl Drop for PacedReclamation {
+    fn drop(&mut self) {
+        self.device
+            .0
+            .inner()
+            .paced_owners
+            .fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 /// Owned stage commands and their queue position. Native wgpu-core lowers
 /// the recorded passes to the driver inside `finish` on the executing thread.
 #[must_use = "dropping stage work cancels its unsubmitted queue turn"]
@@ -1919,6 +2053,31 @@ impl Queue {
         resources: &[ResourceLease],
     ) -> Result<wgpu::SubmissionIndex, RenderFailure> {
         self.order().wait_pending(self)?;
+        self.submit_external_buffers(commands, resources)
+    }
+
+    /// Sample a pinned stage slot after its write was submitted on this queue.
+    /// Queue order also covers writes whose CPU completion callback is pending.
+    /// The caller supplies only reads of that slot and writes to window-owned outputs.
+    /// Later movie encoders target different slots, so the window does not
+    /// depend on their reserved turns. Driver submission and accounting still
+    /// pass through the same device gate as every other queue submission.
+    pub fn submit_window_sample(
+        &self,
+        sample: &crate::gpu_runtime::HostSample,
+        commands: impl FnOnce() -> wgpu::CommandBuffer,
+    ) -> Result<wgpu::SubmissionIndex, RenderFailure> {
+        self.submit_external_buffers(
+            std::iter::once_with(commands),
+            std::slice::from_ref(sample.resource()),
+        )
+    }
+
+    fn submit_external_buffers(
+        &self,
+        commands: impl IntoIterator<Item = wgpu::CommandBuffer>,
+        resources: &[ResourceLease],
+    ) -> Result<wgpu::SubmissionIndex, RenderFailure> {
         let commands = commands.into_iter().map(|raw| CommandBuffer {
             raw,
             bitmap_writes: None,
@@ -1945,8 +2104,8 @@ impl Queue {
         let gate = loop {
             self.0.runtime().check_health()?;
             let gate = lock_for_submission(&self.0.0.inner().submission_gate);
-            let stats = self.0.runtime().stats();
-            if stats.submitted - stats.completed < 2 {
+            let (submitted, completed) = self.0.runtime().submission_progress();
+            if submitted - completed < 2 {
                 break gate;
             }
             drop(gate);
@@ -1994,7 +2153,7 @@ impl Queue {
                     submitted.store(true, Ordering::Release);
                 }
                 {
-                    let completed = self.0.runtime().stats().completed;
+                    let (_, completed) = self.0.runtime().submission_progress();
                     let mut pending = self
                         .0
                         .0

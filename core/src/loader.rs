@@ -57,6 +57,7 @@ use ruffle_common::tag_utils::LoadBytesInfo;
 use ruffle_macros::istr;
 use ruffle_render::utils::{JpegTagFormat, determine_jpeg_tag_format};
 use slotmap::{SlotMap, new_key_type};
+use std::collections::VecDeque;
 use std::fmt;
 use std::str::FromStr;
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
@@ -228,6 +229,7 @@ impl From<crate::avm1::Error<'_>> for Error {
 #[collect(no_drop)]
 pub struct LoadManager<'gc> {
     movies: SlotMap<LoaderHandle, MovieLoader<'gc>>,
+    pending_imports: VecDeque<MovieClip<'gc>>,
     active_reads: Vec<ActiveRead<'gc>>,
     next_read: u64,
     session_generation: u64,
@@ -270,6 +272,7 @@ impl<'gc> LoadManager<'gc> {
             session_generation: next_session_generation(),
             root_tasks: root_task_channel(),
             movies: SlotMap::with_key(),
+            pending_imports: VecDeque::new(),
             active_reads: Vec::new(),
             next_read: 0,
             movie_budgets: MovieBudgets::default(),
@@ -298,6 +301,7 @@ impl<'gc> LoadManager<'gc> {
 
     pub(crate) fn cancel_root_read(&mut self) {
         self.cancel_root_request();
+        self.pending_imports.clear();
         // Dropping the old sender wakes every task queued by the previous root.
         self.root_tasks = root_task_channel();
         // set_root_movie retires reads belonging to the previous movie.
@@ -579,7 +583,17 @@ impl<'gc> LoadManager<'gc> {
                     clip.set_cur_preload_frame(0);
                     uc.library.library_for_movie_mut(movie, uc.gc_context);
                     tracing::info!("Loading imported movie: {:?}", url);
-                    clip.preload(uc, &mut ExecutionLimit::none());
+                    let finished = ExecutionLimit::for_preload(
+                        uc.preload_budget,
+                        ExecutionLimit::none(),
+                        |limit| clip.preload(uc, limit),
+                    );
+                    if !finished && uc.preload_budget.is_some() {
+                        if importer.current(uc).is_some() {
+                            uc.load_manager.pending_imports.push_back(clip);
+                        }
+                        return Ok(());
+                    }
                 } else {
                     tracing::warn!(
                         "Unsupported content type for ImportAssets: {:?}",
@@ -659,6 +673,34 @@ impl<'gc> LoadManager<'gc> {
         }
     }
 
+    /// Imported libraries may themselves be waiting on another import. Advance
+    /// each at most once before the root, including when the root is blocked.
+    pub(crate) fn preload_imports(
+        context: &mut UpdateContext<'gc>,
+        limit: &mut ExecutionLimit,
+    ) -> bool {
+        for _ in 0..context.load_manager.pending_imports.len() {
+            if limit.is_deferred() {
+                break;
+            }
+            let Some(clip) = context.load_manager.pending_imports.pop_front() else {
+                break;
+            };
+            if clip.current_importer(context).is_none() {
+                continue;
+            }
+            let finished = clip.preload(context, limit);
+            if let Some(importer) = clip.current_importer(context) {
+                if finished {
+                    importer.finish_importing();
+                } else {
+                    context.load_manager.pending_imports.push_back(clip);
+                }
+            }
+        }
+        context.load_manager.pending_imports.is_empty()
+    }
+
     /// Process tags on all loaders in the Parsing phase.
     ///
     /// Returns true if *all* loaders finished preloading.
@@ -667,13 +709,15 @@ impl<'gc> LoadManager<'gc> {
         let handles: Vec<_> = context.load_manager.movies.iter().map(|(h, _)| h).collect();
 
         for handle in handles {
-            let status = match context.load_manager.get_loader(handle) {
-                Some(MovieLoader { loader_status, .. }) => Some(loader_status),
-                _ => None,
-            };
-
-            if matches!(status, Some(LoaderStatus::Parsing)) {
-                match MovieLoader::preload_tick(handle, context, limit, 0, false) {
+            if let Some(LoaderStatus::Parsing { status, redirected }) = context
+                .load_manager
+                .get_loader(handle)
+                .map(|loader| loader.loader_status)
+            {
+                if limit.is_deferred() {
+                    return false;
+                }
+                match MovieLoader::preload_tick(handle, context, limit, status, redirected) {
                     Ok(f) => did_finish = did_finish && f,
                     Err(e) => tracing::error!("Error encountered while preloading movie: {}", e),
                 }
@@ -796,6 +840,15 @@ impl Default for LoadManager<'_> {
 }
 
 #[cfg(test)]
+pub(crate) fn file_loader_fixture() -> crate::player::PlayerBuilder {
+    // File reads reserve the entire input window. One poll must be able to
+    // start this fixture's read while other loader tests run in parallel.
+    let budget = ruffle_memory::MemoryManager::process().budget_bytes();
+    crate::player::PlayerBuilder::new()
+        .with_memory_manager(ruffle_memory::MemoryManager::new(budget))
+}
+
+#[cfg(test)]
 mod generation_tests {
     #[test]
     fn newer_request_invalidates_previous_generation() {
@@ -883,7 +936,10 @@ pub enum LoaderStatus {
     /// The movie hasn't been loaded yet.
     Pending,
     /// The movie is currently being parsed (e.g. mc.preload)
-    Parsing,
+    Parsing {
+        status: u16,
+        redirected: bool,
+    },
     /// The movie loaded successfully.
     Succeeded,
     /// An error occurred while loading the movie.
@@ -2411,7 +2467,7 @@ impl<'gc> MovieLoader<'gc> {
                 loader_status,
                 ..
             }) => {
-                *loader_status = LoaderStatus::Parsing;
+                *loader_status = LoaderStatus::Parsing { status, redirected };
                 *old = Some(movie)
             }
             _ => unreachable!(),
@@ -2518,12 +2574,15 @@ impl<'gc> MovieLoader<'gc> {
 
                 // NOTE: Certain tests specifically expect small files to preload immediately
                 if !from_bytes {
-                    MovieLoader::preload_tick(
-                        handle,
-                        uc,
-                        &mut ExecutionLimit::with_max_ops_and_time(10000, Duration::from_millis(1)),
-                        status,
-                        redirected,
+                    ExecutionLimit::for_preload(
+                        uc.preload_budget,
+                        ExecutionLimit::with_max_ops_and_time(10000, Duration::from_millis(1)),
+                        |limit| {
+                            if limit.is_deferred() {
+                                return Ok(false);
+                            }
+                            MovieLoader::preload_tick(handle, uc, limit, status, redirected)
+                        },
                     )?;
                 };
 
@@ -3123,7 +3182,7 @@ impl<'gc> MovieLoader<'gc> {
             LoaderStatus::BeforeStart
             | LoaderStatus::UnloadedBeforeStart
             | LoaderStatus::Pending => false,
-            LoaderStatus::Parsing => false,
+            LoaderStatus::Parsing { .. } => false,
             LoaderStatus::Failed => true,
             LoaderStatus::Succeeded => {
                 // AVM2 is handled separately

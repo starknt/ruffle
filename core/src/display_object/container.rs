@@ -2,8 +2,8 @@
 
 use crate::avm1::{Activation, ActivationIdentifier};
 use crate::avm2::{
-    Activation as Avm2Activation, Avm2, EventObject as Avm2EventObject, Multiname as Avm2Multiname,
-    Value as Avm2Value,
+    Activation as Avm2Activation, Avm2, Multiname as Avm2Multiname, Value as Avm2Value,
+    dispatch_display_list_event,
 };
 use crate::context::{RenderContext, UpdateContext};
 use crate::display_object::avm1_button::Avm1Button;
@@ -30,7 +30,14 @@ use std::rc::Rc;
 // during reentrant timeline operations. A rename invalidates every cached hit
 // on this player thread without borrowing any container during the mutation.
 thread_local! {
+    // A display object can temporarily appear in a second list during a
+    // reentrant reparent. Notify all negative mask caches on this VM thread.
+    static MASK_GENERATION: Cell<u32> = const { Cell::new(1) };
     static CHILD_NAME_GENERATION: Cell<u64> = const { Cell::new(0) };
+}
+
+pub(super) fn child_gained_clip_depth() {
+    MASK_GENERATION.set(MASK_GENERATION.get().saturating_add(1));
 }
 
 pub(super) fn invalidate_child_names() {
@@ -54,8 +61,8 @@ pub fn dispatch_removed_from_stage_event<'gc>(
     context: &mut UpdateContext<'gc>,
 ) {
     if let Some(object) = child.object2() {
-        let removed_evt = Avm2EventObject::bare_default_event(context, "removedFromStage");
-        Avm2::dispatch_event(context, removed_evt, object.into());
+        let name = istr!(context, "removedFromStage");
+        dispatch_display_list_event(context, object.into(), name, false);
     }
 
     if let Some(child_container) = child.as_container() {
@@ -69,8 +76,8 @@ pub fn dispatch_removed_from_stage_event<'gc>(
 /// whilst doing so.
 pub fn dispatch_removed_event<'gc>(child: DisplayObject<'gc>, context: &mut UpdateContext<'gc>) {
     if let Some(object) = child.object2() {
-        let removed_evt = Avm2EventObject::bare_event(context, "removed", true, false);
-        Avm2::dispatch_event(context, removed_evt, object.into());
+        let name = istr!(context, "removed");
+        dispatch_display_list_event(context, object.into(), name, true);
 
         if child.is_on_stage(context) {
             dispatch_removed_from_stage_event(child, context)
@@ -84,8 +91,8 @@ pub fn dispatch_added_to_stage_event_only<'gc>(
     context: &mut UpdateContext<'gc>,
 ) {
     if let Some(object) = child.object2() {
-        let added_evt = Avm2EventObject::bare_default_event(context, "addedToStage");
-        Avm2::dispatch_event(context, added_evt, object.into());
+        let name = istr!(context, "addedToStage");
+        dispatch_display_list_event(context, object.into(), name, false);
     }
 }
 
@@ -113,8 +120,8 @@ pub fn dispatch_added_to_stage_event<'gc>(
 /// whilst doing so.
 pub fn dispatch_added_event_only<'gc>(child: DisplayObject<'gc>, context: &mut UpdateContext<'gc>) {
     if let Some(object) = child.object2() {
-        let added_evt = Avm2EventObject::bare_event(context, "added", true, false);
-        Avm2::dispatch_event(context, added_evt, object.into());
+        let name = istr!(context, "added");
+        dispatch_display_list_event(context, object.into(), name, true);
     }
 }
 
@@ -712,6 +719,7 @@ pub struct ChildContainer<'gc> {
     ///
     /// This should be more efficient than switching the render list to a `BTreeMap`,
     /// as it will usually be false
+    mask_free_generation: Cell<u32>,
     has_pending_removals: bool,
 
     mouse_children: bool,
@@ -724,6 +732,16 @@ pub struct ChildContainer<'gc> {
 }
 
 impl<'gc> ChildContainer<'gc> {
+    pub(super) fn known_mask_free(&self) -> bool {
+        let generation = MASK_GENERATION.get();
+        // At saturation fall back to scans for the rest of the thread lifetime.
+        generation != u32::MAX && self.mask_free_generation.get() == generation
+    }
+
+    pub(super) fn remember_mask_free(&self) {
+        self.mask_free_generation.set(MASK_GENERATION.get());
+    }
+
     pub(super) fn children_epoch(&self) -> u64 {
         self.children_epoch
     }
@@ -735,6 +753,7 @@ impl<'gc> ChildContainer<'gc> {
             lifecycle_indices: OnceCell::new(),
             last_name_hit: Cell::new(None),
             depth_list: BTreeMap::new(),
+            mask_free_generation: Cell::new(0),
             has_pending_removals: false,
             mouse_children: true,
             is_action_script_3: movie.is_action_script_3(),
@@ -984,7 +1003,7 @@ impl<'gc> ChildContainer<'gc> {
     }
 
     /// Get the number of children on the render list.
-    fn num_children(&self) -> usize {
+    pub(super) fn num_children(&self) -> usize {
         self.render_list.len()
     }
 
@@ -1165,7 +1184,7 @@ impl<'gc> ChildContainer<'gc> {
         let cur_depth = child.depth();
         // Note that the depth returned by AS will be offset by the `AVM_DEPTH_BIAS`, so this is really `-(cur_depth+1+AVM_DEPTH_BIAS)`
         child.set_depth(-cur_depth - 1);
-        child.set_avm1_pending_removal(true);
+        context.avm1.mark_for_delayed_removal(child);
 
         if let Some(mc) = child.as_movie_clip() {
             // Clip events should still fire
@@ -1174,6 +1193,7 @@ impl<'gc> ChildContainer<'gc> {
     }
 
     fn render_list_mut(&mut self) -> &mut Order<'gc> {
+        self.mask_free_generation.set(0);
         self.lifecycle_indices.take();
         self.last_name_hit.set(None);
         self.children_epoch = self.children_epoch.wrapping_add(1);

@@ -54,7 +54,17 @@ pub struct EventObjectData<'gc> {
     event: RefLock<Event<'gc>>,
 }
 
+#[cfg(test)]
+thread_local! {
+    static BARE_EVENTS_CREATED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl<'gc> EventObject<'gc> {
+    #[cfg(test)]
+    pub(crate) fn bare_event_count() -> usize {
+        BARE_EVENTS_CREATED.get()
+    }
+
     /// Create a bare Event instance while skipping the usual `construct()` pipeline.
     /// It's just slightly faster and doesn't require an Activation.
     /// This is equivalent to
@@ -75,10 +85,20 @@ impl<'gc> EventObject<'gc> {
         bubbles: bool,
         cancelable: bool,
     ) -> EventObject<'gc> {
+        let event_type = AvmString::new_utf8(context.gc(), event_type);
+        Self::bare_event_with_type(context, event_type, bubbles, cancelable)
+    }
+
+    pub(crate) fn bare_event_with_type(
+        context: &mut UpdateContext<'gc>,
+        event_type: AvmString<'gc>,
+        bubbles: bool,
+        cancelable: bool,
+    ) -> EventObject<'gc> {
+        #[cfg(test)]
+        BARE_EVENTS_CREATED.set(BARE_EVENTS_CREATED.get() + 1);
         let class = context.avm2.classes().event;
         let base = ScriptObjectData::new(class);
-
-        let event_type = AvmString::new_utf8(context.gc(), event_type);
 
         let mut event = Event::new(event_type);
         event.set_bubbles(bubbles);

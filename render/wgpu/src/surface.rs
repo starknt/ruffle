@@ -37,6 +37,7 @@ use chunk::ChunkBlendMode;
 #[derive(Clone, Debug)]
 pub struct Surface {
     pub(crate) display: Option<Arc<dyn crate::display_bitmap::DisplayBitmapEnhancer>>,
+    pub(crate) repeated_tiles: bool,
     size: wgpu::Extent3d,
     origin: [u32; 2],
     draw_projection: Option<Arc<crate::globals::Globals>>,
@@ -47,11 +48,13 @@ pub struct Surface {
 }
 
 impl Surface {
-    pub fn with_display(
+    pub fn with_stage_options(
         mut self,
         display: Option<Arc<dyn crate::display_bitmap::DisplayBitmapEnhancer>>,
+        repeated_tiles: bool,
     ) -> Self {
         self.display = display;
+        self.repeated_tiles = repeated_tiles;
         self
     }
     pub fn with_origin(mut self, origin: [u32; 2]) -> Self {
@@ -84,6 +87,7 @@ impl Surface {
         let pipelines = descriptors.pipelines(sample_count, frame_buffer_format)?;
         Ok(Self {
             display: None,
+            repeated_tiles: false,
             origin: [0, 0],
             draw_projection: None,
             size,
@@ -248,7 +252,7 @@ impl Surface {
             CommandBatches::new(commands, descriptors.runtime.config().transient_watermark)
         {
             let chunks = chunk_blends(
-                self.display.as_ref(),
+                self,
                 commands,
                 descriptors,
                 staging_belt,
@@ -350,6 +354,11 @@ impl Surface {
                     } => {
                         let parent_blend_buffer =
                             target.update_blend_buffer(descriptors, texture_pool, draw_encoder)?;
+                        ruffle_render::profile::work(|w| {
+                            w.blend_full_shader_copies += 1;
+                            w.blend_full_shader_pixels +=
+                                u64::from(target.width()) * u64::from(target.height());
+                        });
                         target.restore_multisample_regions(descriptors, draw_encoder)?;
                         run_pixelbender_shader_impl(
                             descriptors,
@@ -412,7 +421,17 @@ impl Surface {
                             && region.width == parent.width()
                             && region.height == parent.height()
                         {
-                            parent.update_blend_buffer(descriptors, texture_pool, draw_encoder)?
+                            let buffer = parent.update_blend_buffer(
+                                descriptors,
+                                texture_pool,
+                                draw_encoder,
+                            )?;
+                            ruffle_render::profile::work(|w| {
+                                w.blend_full_builtin_copies += 1;
+                                w.blend_full_builtin_pixels +=
+                                    u64::from(region.width) * u64::from(region.height);
+                            });
+                            buffer
                         } else {
                             bounded_buffer = parent.copy_blend_region(
                                 descriptors,
@@ -420,6 +439,10 @@ impl Surface {
                                 draw_encoder,
                                 region,
                             )?;
+                            ruffle_render::profile::work(|w| {
+                                w.blend_bounded_pixels +=
+                                    u64::from(region.width) * u64::from(region.height);
+                            });
                             &bounded_buffer
                         };
 

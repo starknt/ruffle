@@ -35,7 +35,7 @@ pub enum LayerRef<'a> {
 /// Every complex blend will be its own item, but every other draw will be chunked together
 #[expect(clippy::too_many_arguments)]
 pub fn chunk_blends<'encoder, 'global: 'encoder>(
-    display: Option<&'encoder Arc<dyn crate::display_bitmap::DisplayBitmapEnhancer>>,
+    surface: &'encoder Surface,
     commands: PlannedList,
     descriptors: &'encoder Descriptors,
     staging_belt: &'encoder mut crate::gpu_resources::StagingBelt,
@@ -52,7 +52,7 @@ pub fn chunk_blends<'encoder, 'global: 'encoder>(
     mask_state: MaskState,
 ) -> Result<Vec<Chunk>, crate::gpu_runtime::RenderFailure> {
     WgpuCommandHandler::new(
-        display,
+        surface,
         descriptors,
         staging_belt,
         chunk_buffers,
@@ -118,7 +118,7 @@ impl SolidInputKey {
 }
 
 struct WgpuCommandHandler<'encoder, 'global: 'encoder> {
-    display: Option<&'encoder Arc<dyn crate::display_bitmap::DisplayBitmapEnhancer>>,
+    surface: &'encoder Surface,
     descriptors: &'encoder Descriptors,
     quality: StageQuality,
     width: u32,
@@ -145,7 +145,7 @@ struct WgpuCommandHandler<'encoder, 'global: 'encoder> {
 impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
     #[expect(clippy::too_many_arguments)]
     fn new(
-        display: Option<&'encoder Arc<dyn crate::display_bitmap::DisplayBitmapEnhancer>>,
+        surface: &'encoder Surface,
         descriptors: &'encoder Descriptors,
         staging_belt: &'encoder mut crate::gpu_resources::StagingBelt,
         chunk_buffers: &'encoder mut ChunkBuffers,
@@ -168,7 +168,7 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
         let emulate_lines = descriptors.backend == Backend::Dx12;
 
         Self {
-            display,
+            surface,
             descriptors,
             quality,
             width,
@@ -424,7 +424,7 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
         let result = (|| -> Result<(), crate::gpu_runtime::RenderFailure> {
             let original = as_texture(&bitmap, &self.descriptors.device)?;
             let derived = if smoothing
-                && let Some(enhancer) = self.display
+                && let Some(enhancer) = &self.surface.display
                 && let Some(source) = crate::display_bitmap::Source::for_handle(&bitmap)
             {
                 let m = &transform.matrix;
@@ -606,7 +606,7 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
                 }
                 DrawType::Bitmap { binds, display } => {
                     let mut binds = binds.bind_group.clone();
-                    if let (Some(enhancer), Some(fill)) = (self.display, display)
+                    if let (Some(enhancer), Some(fill)) = (&self.surface.display, display)
                         && let Some(source) = fill.source.refresh()
                     {
                         let sampling = if fill.repeating {
@@ -783,17 +783,18 @@ impl WgpuCommandHandler<'_, '_> {
             };
             let blend_type = BlendType::from(blend_mode);
             let clear_color = blend_type.default_color();
-            let commands = if self.display.is_none()
-                && self.descriptors.direct_bitmap_blends
-                && matches!(blend_type, BlendType::Trivial(_))
-            {
+            let simple = self.surface.display.is_none()
+                && self
+                    .descriptors
+                    .direct_bitmap_blends
+                    .unwrap_or(self.surface.repeated_tiles)
+                && matches!(blend_type, BlendType::Trivial(_));
+            let commands = if simple {
                 commands.remove_redundant_add_layers(region)
             } else {
                 commands
             };
-            let direct = if self.display.is_none()
-                && self.descriptors.direct_bitmap_blends
-                && matches!(blend_type, BlendType::Trivial(_))
+            let direct = if simple
                 && matches!(
                     self.mask_state.mode,
                     MaskMode::NoMask | MaskMode::DrawMaskedContent
@@ -835,19 +836,22 @@ impl WgpuCommandHandler<'_, '_> {
                     .find(|(candidate, _)| candidate == key)
                     .map(|(_, texture)| texture.clone())
             });
-            let raster_key = self.descriptors.blend_inputs.as_ref().and_then(|cache| {
-                if self.display.is_some()
-                    || direct.is_some()
-                    || reused.is_some()
-                    || matches!(blend_type, BlendType::Shader(_))
-                {
-                    return None;
-                }
-                Some((
-                    cache,
-                    crate::blend_inputs::Key::capture(&commands, region, self.quality)?,
-                ))
-            });
+            let raster_key = if self.surface.display.is_none()
+                && direct.is_none()
+                && reused.is_none()
+                && !matches!(blend_type, BlendType::Shader(_))
+            {
+                self.descriptors
+                    .blend_cache(self.surface.repeated_tiles)
+                    .and_then(|cache| {
+                        Some((
+                            cache,
+                            crate::blend_inputs::Key::capture(&commands, region, self.quality)?,
+                        ))
+                    })
+            } else {
+                None
+            };
             let mut region = region;
             let texture = if let Some((texture, bounds)) = direct {
                 region = bounds;
@@ -857,7 +861,7 @@ impl WgpuCommandHandler<'_, '_> {
                 PoolOrArcTexture::Shared(texture)
             } else if let Some(texture) = raster_key
                 .as_ref()
-                .and_then(|(cache, key)| cache.lookup(key))
+                .and_then(|(cache, key)| cache.lookup(key, self.draw_encoder))
             {
                 ruffle_render::profile::work(|w| w.blend_raster_hits += 1);
                 PoolOrArcTexture::Manual(texture)
@@ -874,7 +878,7 @@ impl WgpuCommandHandler<'_, '_> {
                     wgpu::TextureFormat::Rgba8Unorm,
                 )?
                 .with_origin([region.x, region.y])
-                .with_display(self.display.cloned());
+                .with_stage_options(self.surface.display.clone(), self.surface.repeated_tiles);
                 let target = surface.draw_commands(
                     RenderTargetMode::FreshWithColor(clear_color),
                     self.descriptors,
@@ -892,7 +896,12 @@ impl WgpuCommandHandler<'_, '_> {
                 let texture = match (target.take_color_texture(), admitted) {
                     (PoolOrArcTexture::Pool(entry), Some((cache, ticket, key))) => {
                         let raster = entry.into_owned();
-                        cache.store(key, raster.clone(), ticket);
+                        cache.store(
+                            key,
+                            raster.clone(),
+                            ticket,
+                            self.draw_encoder.pending_bitmap_write(),
+                        );
                         PoolOrArcTexture::Manual(raster)
                     }
                     (texture, _) => texture,
@@ -1124,7 +1133,10 @@ impl WgpuCommandHandler<'_, '_> {
                     .map(|surface| {
                         surface
                             .with_origin([region.x, region.y])
-                            .with_display(self.display.cloned())
+                            .with_stage_options(
+                                self.surface.display.clone(),
+                                self.surface.repeated_tiles,
+                            )
                     })
                 })
                 .transpose()?;

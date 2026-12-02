@@ -54,6 +54,37 @@ fn two_players_share_one_emergency_gc_per_process_pressure_cycle() {
 }
 
 #[test]
+fn paging_out_private_memory_preserves_pressure_and_resident_measurements() {
+    let manager = MemoryManager::new(1000);
+    let scope = manager.player();
+    let _tracked = scope.track(MemoryKind::GcHeap, 600);
+    let record = |rss_bytes, swap_bytes| {
+        manager.sample_process_memory(Some(ProcessMemory {
+            rss_bytes,
+            swap_bytes,
+        }))
+    };
+    record(970, Some(0));
+    assert!(scope.gc_pressure().2);
+    record(220, Some(750));
+    let snapshot = manager.snapshot();
+    assert_eq!(snapshot.rss_bytes, Some(220));
+    assert_eq!(snapshot.swap_bytes, Some(750));
+    assert_eq!(snapshot.pressure.level, PressureLevel::Critical);
+    assert!(!scope.gc_pressure().2);
+    record(220, Some(400));
+    assert_eq!(manager.pressure().level, PressureLevel::Moderate);
+    assert!(
+        scope.try_reserve(MemoryKind::Decode, 370).is_some(),
+        "double-counted tracked bytes"
+    );
+    manager.sample_rss(Some(220));
+    assert_eq!(manager.snapshot().swap_bytes, None);
+    manager.sample_process_memory(None);
+    assert!(manager.snapshot().rss_bytes.is_none() && manager.snapshot().swap_bytes.is_none());
+}
+
+#[test]
 fn optional_work_accounts_for_uncommitted_reservations_above_rss_and_os_pressure() {
     let manager = MemoryManager::new(1024);
     let player = manager.player();

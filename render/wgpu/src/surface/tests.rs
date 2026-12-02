@@ -697,7 +697,7 @@ fn aligned_single_bitmap_blends_preserve_pixels_without_an_isolation_target() {
     use ruffle_render::bitmap::{Bitmap, BitmapFormat, PixelRegion, PixelSnapping};
     use ruffle_render::transform::Transform;
     let mut descriptors = gpu();
-    Arc::get_mut(&mut descriptors).unwrap().direct_bitmap_blends = true;
+    Arc::get_mut(&mut descriptors).unwrap().direct_bitmap_blends = Some(true);
     for quality in [StageQuality::Low, StageQuality::High] {
         for mode in [
             BlendMode::Layer,
@@ -762,7 +762,7 @@ fn single_nested_add_on_a_clear_isolation_preserves_msaa_edges() {
     let mut work = Vec::new();
     for direct in [false, true] {
         let mut descriptors = gpu();
-        Arc::get_mut(&mut descriptors).unwrap().direct_bitmap_blends = direct;
+        Arc::get_mut(&mut descriptors).unwrap().direct_bitmap_blends = Some(direct);
         let target = TextureTarget::new(&descriptors.device, (48, 40)).unwrap();
         let mut renderer = WgpuRenderBackend::with_options(descriptors, target, false).unwrap();
         renderer.set_quality(StageQuality::High).unwrap();
@@ -809,6 +809,45 @@ fn single_nested_add_on_a_clear_isolation_preserves_msaa_edges() {
 
 #[test]
 #[ignore = "requires a Vulkan adapter"]
+fn canceled_stage_cannot_publish_blend_pixels_to_another_renderer() {
+    let mut descriptors = gpu();
+    Arc::get_mut(&mut descriptors).unwrap().blend_rasters = Some(true);
+    let renderer = || {
+        let target = TextureTarget::new(&descriptors.device, (12, 8)).unwrap();
+        WgpuRenderBackend::with_options(descriptors.clone(), target, false).unwrap()
+    };
+    let mut producer = renderer();
+    let mut consumer = renderer();
+    let mut child = CommandList::new();
+    rect(&mut child, 1., 1., 4., 5., Color::RED);
+    rect(&mut child, 6., 1., 4., 5., Color::BLUE);
+    let mut picture = CommandList::new();
+    picture.blend(child, RenderBlendMode::Builtin(BlendMode::Lighten));
+    let metrics = ruffle_render::profile::RenderMetrics::default();
+    let _scope = ruffle_render::profile::enter(Some(&metrics));
+
+    assert!(producer.prepare_frame().unwrap());
+    let packet = producer
+        .capture_stage_packet(Color::BLACK, picture.clone(), vec![])
+        .unwrap();
+    drop(producer.encode_stage_packet(packet).unwrap());
+
+    consumer
+        .submit_frame(Color::BLACK, picture.clone(), vec![])
+        .unwrap();
+    let image = consumer.capture_frame().unwrap().unwrap();
+    assert_eq!(image.get_pixel(2, 2).0, [255, 0, 0, 255]);
+    assert_eq!(image.get_pixel(7, 2).0, [0, 0, 255, 255]);
+    let before = metrics.snapshot().work;
+    consumer
+        .submit_frame(Color::BLACK, picture, vec![])
+        .unwrap();
+    assert_eq!(consumer.capture_frame().unwrap().unwrap(), image);
+    assert_eq!(metrics.snapshot().work.delta(before).blend_raster_hits, 1);
+}
+
+#[test]
+#[ignore = "requires a Vulkan adapter"]
 fn animated_blend_inputs_reuse_only_identical_pixels_when_the_backdrop_changes() {
     use crate::resource_scheduler::ResourceScheduler;
     use ruffle_render::bitmap::{Bitmap, BitmapFormat, PixelRegion, PixelSnapping};
@@ -819,9 +858,14 @@ fn animated_blend_inputs_reuse_only_identical_pixels_when_the_backdrop_changes()
         let mut descriptors = gpu();
         let desc = Arc::get_mut(&mut descriptors).unwrap();
         let scheduler = cache_budget.map(|bytes| ResourceScheduler::new(0, bytes));
-        desc.blend_inputs = scheduler
-            .as_ref()
-            .map(crate::blend_inputs::BlendInputs::new);
+        desc.blend_rasters = Some(scheduler.is_some());
+        if let Some(scheduler) = &scheduler {
+            assert!(
+                desc.blend_inputs
+                    .set(crate::blend_inputs::BlendInputs::new(scheduler))
+                    .is_ok()
+            );
+        }
         let target = TextureTarget::new(&descriptors.device, (40, 32)).unwrap();
         let mut renderer =
             WgpuRenderBackend::with_options(descriptors.clone(), target, false).unwrap();
@@ -3496,7 +3540,7 @@ fn repeated_small_filtered_draws_match_fresh_pixels_after_edits_and_idle() {
     };
     let descriptors = gpu();
     let mut reference = Vec::new();
-    for reuse in [false, true] {
+    for (reuse, packet) in [(false, false), (true, false), (true, true)] {
         let target = TextureTarget::new(&descriptors.device, (96, 24)).unwrap();
         let mut renderer =
             WgpuRenderBackend::with_options(descriptors.clone(), target, false).unwrap();
@@ -3508,6 +3552,7 @@ fn repeated_small_filtered_draws_match_fresh_pixels_after_edits_and_idle() {
         let source = renderer.register_bitmap(pixels([255, 0, 40, 255])).unwrap();
         let metrics = ruffle_render::profile::RenderMetrics::default();
         let _scope = ruffle_render::profile::enter(Some(&metrics));
+        let mut display_leases = Vec::new();
         // After the edits, cycle 33 groups of eight distinct subpixel placements.
         // Replaying the cycle exercises more than one atlas page.
         for frame in 0usize..73 {
@@ -3559,24 +3604,47 @@ fn repeated_small_filtered_draws_match_fresh_pixels_after_edits_and_idle() {
                         flags: swf::BlurFilterFlags::from_passes(1),
                     })],
                 });
-                stage.render_bitmap(
+                if packet {
+                    display_leases.push(renderer.retain_bitmap_cache(&handle).unwrap());
+                }
+                let mut particle = CommandList::new();
+                particle.render_bitmap(
                     handle,
                     Transform {
                         matrix: Matrix::translate(Twips::from_pixels_i32(i * 12), Twips::ZERO),
                         ..Default::default()
                     },
-                    false,
-                    PixelSnapping::Never,
+                    true,
+                    PixelSnapping::Always,
                     PixelRegion::for_whole_size(12, 16),
                 );
+                stage.blend(particle, RenderBlendMode::Builtin(BlendMode::Screen));
             }
-            renderer.submit_frame(Color::BLACK, stage, entries).unwrap();
+            if packet {
+                // The first display stays visible. Others may remain reachable in
+                // ActionScript for many frames after leaving the display list.
+                assert!(display_leases[0].bitmap().is_some());
+                assert!(renderer.prepare_frame().unwrap());
+                let captured = renderer
+                    .capture_stage_packet(Color::BLACK, stage, entries)
+                    .unwrap();
+                renderer.submit_stage_packet(captured).unwrap();
+            } else {
+                renderer.submit_frame(Color::BLACK, stage, entries).unwrap();
+            }
             let image = renderer.capture_frame().unwrap().unwrap().into_raw();
             let work = metrics.snapshot().work.delta(before);
             if reuse {
                 assert_eq!(image, reference[frame], "frame {frame}");
-                if matches!(frame, 2 | 3 | 4 | 5) {
+                if matches!(frame, 2 | 3 | 5) {
                     assert_eq!(work.filtered_tile_hits, 0, "frame {frame}");
+                }
+                if frame == 4 {
+                    assert_eq!(image, reference[2], "restored the original blur");
+                    assert_eq!(
+                        work.filtered_tile_hits, 8,
+                        "changing the blur evicted all eight earlier variants"
+                    );
                 }
                 if frame == 6 {
                     assert!(
@@ -3593,6 +3661,17 @@ fn repeated_small_filtered_draws_match_fresh_pixels_after_edits_and_idle() {
                         work.filtered_tile_hits, 8,
                         "rerendered animation frame {frame}"
                     );
+                }
+                if frame == 72 && packet {
+                    assert!(
+                        work.direct_bitmap_blends > 0,
+                        "packet did not use the repeated tiles"
+                    );
+                    assert!(
+                        display_leases[1].bitmap().is_none(),
+                        "cold display still pins its raster"
+                    );
+                    assert!(display_leases.last().unwrap().bitmap().is_some());
                 }
             } else {
                 if matches!(frame, 2 | 3) {
@@ -4313,6 +4392,55 @@ fn adjacent_geometry_merges_only_contiguous_indices_with_identical_instances() {
     assert!(!first.try_merge(&DrawCommand::DrawLine {
         draw_offsets: offsets
     }));
+}
+
+#[test]
+#[ignore = "requires a Vulkan adapter"]
+fn optional_self_copy_leaves_the_original_readable_under_memory_pressure() {
+    use crate::gpu_runtime::{ResourceKind, ResourceOwner};
+    use ruffle_render::bitmap::{Bitmap, BitmapFormat, PixelRegion};
+
+    let descriptors = gpu();
+    let target = TextureTarget::new(&descriptors.device, (8, 4)).unwrap();
+    let mut renderer = WgpuRenderBackend::with_options(descriptors.clone(), target, false).unwrap();
+    let data = [17, 34, 51, 255].repeat(64 * 64);
+    let bitmap = renderer
+        .register_bitmap(Bitmap::new(64, 64, BitmapFormat::Rgba, data))
+        .unwrap();
+    crate::as_texture(&bitmap, &descriptors.device).unwrap();
+    let version = crate::render_snapshot::bitmap_version(&bitmap).unwrap();
+    let runtime = &descriptors.runtime;
+    let used = runtime.stats().total_bytes;
+    let reservation = runtime
+        .reserve(
+            ResourceKind::Texture,
+            ResourceOwner::default(),
+            runtime.config().hard_limit - used - 8192,
+        )
+        .unwrap();
+
+    let source = PixelRegion::for_region(0, 0, 63, 64);
+    let dest = PixelRegion::for_region(1, 0, 63, 64);
+    assert!(
+        renderer
+            .copy_bitmap_region(bitmap.clone(), source, bitmap.clone(), dest)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        version,
+        crate::render_snapshot::bitmap_version(&bitmap).unwrap()
+    );
+    renderer
+        .read_bitmap_region(
+            &bitmap,
+            PixelRegion::for_pixel(2, 1),
+            Box::new(|bytes, _| assert_eq!(&bytes[..4], &[17, 34, 51, 255])),
+        )
+        .unwrap()
+        .unwrap();
+    runtime.check_health().unwrap();
+    drop(reservation);
 }
 
 #[test]
@@ -5322,6 +5450,10 @@ fn stage_work_matches_direct_pixels_for_graph_and_fast_paths() {
             assert_eq!(draw.route, route);
             let (mut work, _frame) = renderer.encode_stage_packet(packet).unwrap();
             renderer.target().encode_readback(work.encoder());
+            assert!(
+                work.encoder().pending_render_passes() > 0,
+                "stage raster is already encoded on the VM"
+            );
             let submit = move || work.submit().unwrap();
             let index = if threaded {
                 std::thread::spawn(submit).join().unwrap()
@@ -5736,6 +5868,90 @@ fn bitmap_region_readback_does_not_capture_unrequested_rows() {
         bytes.len(),
         256,
         "readback may pad its row but must not copy unrelated rows"
+    );
+}
+
+#[test]
+#[ignore = "requires a Vulkan adapter with RUFFLE_BITMAP_GRID=1"]
+fn bitmap_grid_reads_exact_rgba_and_checks_budget_device_and_session() {
+    use crate::gpu_runtime::{RenderFailureKind, ResourceKind};
+    use ruffle_render::bitmap::{Bitmap, BitmapFormat, PixelGrid};
+    let descriptors = gpu();
+    let mut renderer = WgpuRenderBackend::with_options(
+        descriptors.clone(),
+        TextureTarget::new(&descriptors.device, (8, 8)).unwrap(),
+        false,
+    )
+    .unwrap();
+    assert!(renderer.supports_bitmap_grid());
+    let (width, height) = (131, 103);
+    let color = |x: u32, y: u32| [x as u8, y as u8, (x ^ y) as u8, 173u8.max((x ^ y) as u8)];
+    let grid = PixelGrid::for_sample([2, 1], width, height, 4).unwrap();
+    let expected: Vec<u8> = (1..height)
+        .step_by(4)
+        .flat_map(|y| (2..width).step_by(4).flat_map(move |x| color(x, y)))
+        .collect();
+    for format in [BitmapFormat::Rgba, BitmapFormat::Bgra] {
+        let pixels: Vec<u8> = (0..height)
+            .flat_map(|y| {
+                (0..width).flat_map(move |x| {
+                    let mut rgba = color(x, y);
+                    if format == BitmapFormat::Bgra {
+                        rgba.swap(0, 2);
+                    }
+                    rgba
+                })
+            })
+            .collect();
+        let handle = renderer
+            .register_bitmap(Bitmap::new(width, height, format, pixels))
+            .unwrap();
+        assert_eq!(
+            renderer.read_bitmap_grid(&handle, grid).unwrap().unwrap(),
+            expected
+        );
+        let invalid = PixelGrid::for_sample([2, 1], width + 4, height, 4).unwrap();
+        assert_eq!(
+            renderer
+                .read_bitmap_grid(&handle, invalid)
+                .unwrap_err()
+                .kind(),
+            RenderFailureKind::Validation
+        );
+        let budget = descriptors
+            .runtime
+            .reserve(
+                ResourceKind::Buffer,
+                descriptors.descriptor_owner,
+                descriptors.runtime.config().soft_limit,
+            )
+            .unwrap();
+        assert!(renderer.read_bitmap_grid(&handle, grid).unwrap().is_none());
+        drop(budget);
+        assert_eq!(
+            renderer.read_bitmap_grid(&handle, grid).unwrap().unwrap(),
+            expected
+        );
+    }
+    let foreign = gpu();
+    let foreign_target = TextureTarget::new(&foreign.device, (8, 8)).unwrap();
+    let mut other = WgpuRenderBackend::with_options(foreign, foreign_target, false).unwrap();
+    let handle = other
+        .register_bitmap(Bitmap::new(
+            width,
+            height,
+            BitmapFormat::Rgba,
+            vec![0; (width * height * 4) as usize],
+        ))
+        .unwrap();
+    assert_eq!(
+        renderer.read_bitmap_grid(&handle, grid).unwrap_err().kind(),
+        RenderFailureKind::Validation
+    );
+    other.active_frame.operations.close();
+    assert_eq!(
+        other.read_bitmap_grid(&handle, grid).unwrap_err().kind(),
+        RenderFailureKind::Canceled
     );
 }
 

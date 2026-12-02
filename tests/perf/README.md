@@ -91,6 +91,15 @@ frame. Partial updates have their own bounded copies. Keep the completed-frame
 and window measurements separate when testing this path in a player.
 Absent, orphan or duplicate GPU identities never become zero-time measurements.
 
+The `bitmap_grid_scan` case draws a new 960 × 560 bitmap each frame and verifies
+8,400 ActionScript `getPixel32` results. The upper-left square turns red and the
+SWF reports a trace if a result is wrong. Run the same SWF on the same Vulkan
+adapter with `RUFFLE_BITMAP_GRID=0` and `RUFFLE_BITMAP_GRID=1` to compare
+regional reads with GPU gathering. The Aola capture profile records
+`bitmapReadbacks`, `bitmapReadbackBytes`, `bitmapReadbackNs` and
+`renderWork.bitmap_grid_dispatches` per frame. Exclude the first two frames
+when comparing steady scan times, and compare the decoded RGBA for every frame.
+
 `nativeNs.preparation` measures owner-thread CPU preparation and joining, excluding
 GPU publication; it does not sum worker durations. `nativeResources` reports the
 shared device's logical states, resource classes, retry/failure and worker counts.

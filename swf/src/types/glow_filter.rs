@@ -1,7 +1,7 @@
 use crate::{BlurFilter, BlurFilterFlags, Color, Fixed8, Fixed16, Rectangle, Twips};
 use bitflags::bitflags;
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub struct GlowFilter {
     pub color: Color,
     pub blur_x: Fixed16,
@@ -51,7 +51,7 @@ impl GlowFilter {
 }
 
 bitflags! {
-    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
     pub struct GlowFilterFlags: u8 {
         const INNER_GLOW       = 1 << 7;
         const KNOCKOUT         = 1 << 6;

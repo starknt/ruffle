@@ -287,15 +287,49 @@ where
     /// The predicate is polled after every 64 collector steps, so even an
     /// expired time slice makes progress. Outstanding debt remains in the arena.
     #[inline]
-    pub fn collect_debt_until(&mut self, mut should_yield: impl FnMut() -> bool) {
+    pub fn collect_debt_until(&mut self, should_yield: impl FnMut() -> bool) {
+        self.collect_until(RunUntil::PayDebt, Stop::Full, should_yield);
+    }
+
+    /// Advance one cycle even when there is no allocation debt. Returns true at the
+    /// sweep-to-sleep transition. Resume a yielded cycle by calling this again.
+    #[inline]
+    pub fn finish_cycle_until(&mut self, should_yield: impl FnMut() -> bool) -> bool {
+        self.collect_until(RunUntil::Stop, Stop::FinishCycle, should_yield);
+        self.context.phase() == Phase::Sleep
+    }
+
+    #[inline]
+    fn collect_until(&mut self, run: RunUntil, stop: Stop, mut should_yield: impl FnMut() -> bool) {
         let mut steps = 0u8;
         unsafe {
-            self.context
-                .do_collection_until(&self.root, RunUntil::PayDebt, Stop::Full, || {
-                    steps = (steps + 1) % 64;
-                    steps == 0 && should_yield()
-                });
+            self.context.do_collection_until(&self.root, run, stop, || {
+                steps = (steps + 1) % 64;
+                steps == 0 && should_yield()
+            });
         }
+    }
+
+    /// Pay existing sweep debt in a short host idle interval. Never starts
+    /// marking or another cycle. Check for a wake between individual destructors.
+    pub fn pay_sweep_debt_until(&mut self, mut expired: impl FnMut() -> bool) -> bool {
+        if self.collection_phase() != CollectionPhase::Sweeping
+            || self.metrics().allocation_debt() <= 0.0
+            || expired()
+        {
+            return false;
+        }
+        // SAFETY: self.root is the root of this context and the exclusive borrow
+        // prevents mutation for the duration of these complete sweep steps.
+        unsafe {
+            self.context.do_collection_until(
+                &self.root,
+                RunUntil::PayDebt,
+                Stop::FinishCycle,
+                expired,
+            );
+        }
+        true
     }
 
     /// Run only the *marking* part of incremental garbage collection until allocation debt is zero.

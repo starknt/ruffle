@@ -18,6 +18,7 @@ use ruffle_render::{
 };
 use std::{
     collections::HashMap,
+    hash::{Hash, Hasher},
     sync::{
         Arc, Mutex, OnceLock, Weak,
         atomic::{AtomicU64, Ordering},
@@ -360,27 +361,50 @@ impl Reclaim for Retained {
 /// single budget hook. Dropping a lease still releases its image immediately.
 #[derive(Debug)]
 pub(super) struct RetainedBitmaps {
-    entries: parking_lot::Mutex<lru::LruCache<u64, RetainedImage>>,
+    state: parking_lot::Mutex<RetainedState>,
     scheduler: ResourceScheduler,
 }
+
+#[derive(Debug)]
+struct RetainedState {
+    entries: lru::LruCache<u64, RetainedImage>,
+    recent_frames: [u64; 4],
+    stale_before: u64,
+}
+
 impl RetainedBitmaps {
     pub fn new(scheduler: &ResourceScheduler) -> Arc<Self> {
         let cache = Arc::new(Self {
-            entries: parking_lot::Mutex::new(lru::LruCache::unbounded()),
+            state: parking_lot::Mutex::new(RetainedState {
+                entries: lru::LruCache::unbounded(),
+                recent_frames: [0; 4],
+                stale_before: 0,
+            }),
             scheduler: scheduler.clone(),
         });
         scheduler.register(ReclaimClass::Cache, cache.clone());
         cache
     }
 
+    pub fn begin_frame(&self, repeated_tiles: bool) {
+        let mut state = self.state.lock();
+        state.stale_before = if repeated_tiles {
+            state.recent_frames[0]
+        } else {
+            0
+        };
+        state.recent_frames.rotate_left(1);
+        state.recent_frames[3] = self.scheduler.tick();
+    }
+
     fn lease(
         self: &Arc<Self>,
         entry: Option<(Arc<CacheImage>, CacheTicket)>,
     ) -> Arc<dyn BitmapCacheLease> {
-        let mut entries = self.entries.lock();
+        let mut state = self.state.lock();
         let id = self.scheduler.tick();
         if let Some((image, ticket)) = entry {
-            entries.put(
+            state.entries.put(
                 id,
                 RetainedImage {
                     image,
@@ -389,6 +413,17 @@ impl RetainedBitmaps {
                 },
             );
         }
+        // Animations can remove dozens of cached display objects each frame.
+        // Retire at most one cold lease per new lease instead of leaving their
+        // native image destruction to the next GC sweep. Recorded draws own
+        // their handles independently, and a returning display can redraw.
+        let cold = state
+            .entries
+            .peek_lru()
+            .is_some_and(|(_, image)| image.last_use < state.stale_before);
+        let removed = cold.then(|| state.entries.pop_lru());
+        drop(state);
+        drop(removed);
         Arc::new(IndexedLease {
             cache: self.clone(),
             id,
@@ -397,14 +432,15 @@ impl RetainedBitmaps {
 }
 impl Reclaim for RetainedBitmaps {
     fn oldest(&self) -> Option<u64> {
-        self.entries
+        self.state
             .lock()
+            .entries
             .peek_lru()
             .map(|(_, image)| image.last_use)
     }
 
     fn evict_oldest(&self) -> bool {
-        let removed = self.entries.lock().pop_lru();
+        let removed = self.state.lock().entries.pop_lru();
         removed.is_some()
     }
 }
@@ -418,8 +454,9 @@ impl BitmapCacheLease for IndexedLease {
     fn bitmap(&self) -> Option<BitmapInfo> {
         Some(
             self.cache
-                .entries
+                .state
                 .lock()
+                .entries
                 .get_mut(&self.id)?
                 .bitmap(&self.cache.scheduler),
         )
@@ -428,7 +465,7 @@ impl BitmapCacheLease for IndexedLease {
 impl Drop for IndexedLease {
     fn drop(&mut self) {
         // Resource destruction may enter the scheduler. Release the index lock first.
-        let removed = self.cache.entries.lock().pop(&self.id);
+        let removed = self.cache.state.lock().entries.pop(&self.id);
         drop(removed);
     }
 }
@@ -442,6 +479,24 @@ pub(super) enum FilterKey {
     Glow(swf::GlowFilter),
     Shadow(swf::DropShadowFilter),
     Bevel(swf::BevelFilter),
+}
+impl Hash for FilterKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        std::mem::discriminant(self).hash(state);
+        match self {
+            Self::Matrix(matrix) => {
+                for v in matrix.matrix {
+                    // A matrix containing -0.0 compares equal to one containing +0.0.
+                    let bits = if v == 0.0 { 0 } else { v.to_bits() };
+                    bits.hash(state);
+                }
+            }
+            Self::Blur(filter) => filter.hash(state),
+            Self::Glow(filter) => filter.hash(state),
+            Self::Shadow(filter) => filter.hash(state),
+            Self::Bevel(filter) => filter.hash(state),
+        }
+    }
 }
 impl FilterKey {
     pub(super) fn capture(filter: &Filter) -> Option<Self> {

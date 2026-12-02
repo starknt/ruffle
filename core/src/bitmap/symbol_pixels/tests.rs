@@ -213,12 +213,15 @@ use ruffle_render::backend::{Context3D, Context3DProfile, PixelBenderOutput, Pix
 pub struct TestRenderer {
     health: ruffle_render::error::RendererHealth,
     dimensions: ViewportDimensions,
+    pub(crate) compact_bitmaps: bool,
     managed: bool,
     retained: Option<BitmapHandle>,
     registrations: usize,
     pub(crate) loader_uploads: Rc<std::cell::RefCell<Vec<ruffle_render::bitmap::LoaderRequest>>>,
     fail_upload: bool,
     regional: bool,
+    sample_grids: Option<Vec<ruffle_render::bitmap::PixelGrid>>,
+    read_limit: Option<u32>,
     reads: Vec<PixelRegion>,
     uploads: Vec<PixelRegion>,
     sync_reads: usize,
@@ -240,6 +243,9 @@ struct NullShapeHandle;
 impl ShapeHandleImpl for NullShapeHandle {}
 
 impl RenderBackend for TestRenderer {
+    fn supports_compact_bitmap(&self, _width: u32, _height: u32) -> bool {
+        self.compact_bitmaps
+    }
     fn health(&self) -> &ruffle_render::error::RendererHealth {
         &self.health
     }
@@ -418,6 +424,34 @@ impl RenderBackend for TestRenderer {
         self.regional
     }
 
+    fn supports_bitmap_grid(&self) -> bool {
+        self.sample_grids.is_some()
+    }
+
+    fn read_bitmap_grid(
+        &mut self,
+        handle: &BitmapHandle,
+        grid: ruffle_render::bitmap::PixelGrid,
+    ) -> Result<Option<Vec<u8>>, ruffle_render::error::RenderFailure> {
+        self.sample_grids.as_mut().unwrap().push(grid);
+        let [w, h] = grid.size();
+        if self.read_limit.is_some_and(|n| w * h > n) {
+            return Ok(None);
+        }
+        let t = test_handle(handle);
+        let rgba = t.pixels.borrow();
+        let [left, top] = grid.origin();
+        let mut result = Vec::new();
+        for y in 0..h {
+            for x in 0..w {
+                let index =
+                    (((top + y * grid.step()) * t.width + left + x * grid.step()) * 4) as usize;
+                result.extend_from_slice(&rgba[index..index + 4]);
+            }
+        }
+        Ok(Some(result))
+    }
+
     fn read_bitmap_region(
         &mut self,
         handle: &BitmapHandle,
@@ -428,6 +462,16 @@ impl RenderBackend for TestRenderer {
             return Ok(None);
         }
         self.reads.push(region);
+        if self
+            .read_limit
+            .is_some_and(|max| region.width() * region.height() > max)
+        {
+            return Err(ruffle_render::error::RenderFailure::new(
+                ruffle_render::error::RenderFailureKind::BudgetExceeded,
+                "readback reservation denied",
+            )
+            .into());
+        }
         if self.fail_read {
             return Err(ruffle_render::error::RenderFailure::new(
                 ruffle_render::error::RenderFailureKind::MapFailed,
@@ -492,8 +536,16 @@ fn source_with_id(id: u16) -> Rc<SymbolImage> {
         }),
     ))
 }
+pub(in crate::bitmap) fn grid_renderer() -> TestRenderer {
+    let mut backend = renderer(false);
+    backend.regional = true;
+    backend.sample_grids = Some(Vec::new());
+    backend
+}
+
 pub(crate) fn renderer(managed: bool) -> TestRenderer {
     TestRenderer {
+        compact_bitmaps: false,
         health: Default::default(),
         dimensions: ViewportDimensions {
             width: 1,
@@ -506,6 +558,8 @@ pub(crate) fn renderer(managed: bool) -> TestRenderer {
         loader_uploads: Default::default(),
         fail_upload: false,
         regional: false,
+        sample_grids: None,
+        read_limit: None,
         reads: vec![],
         uploads: vec![],
         sync_reads: 0,
@@ -543,7 +597,11 @@ fn snapshot(handle: &BitmapHandle, region: PixelRegion) -> SnapshotSync {
         stride: region.width() * 4,
     }
 }
-fn gpu_fill(handle: &BitmapHandle, region: PixelRegion, color: [u8; 4]) -> Box<dyn SyncHandle> {
+pub(in crate::bitmap) fn gpu_fill(
+    handle: &BitmapHandle,
+    region: PixelRegion,
+    color: [u8; 4],
+) -> Box<dyn SyncHandle> {
     let target = test_handle(handle);
     {
         let mut pixels = target.pixels.borrow_mut();
@@ -705,6 +763,278 @@ fn sequential_pixel_reads_amortize_native_synchronization_without_changing_pixel
             "each authoritative pixel should be copied once"
         );
         assert!(bitmap.can_read(full));
+    });
+}
+
+#[test]
+fn native_bitmap_scan_batches_rows_and_columns_and_resets_on_a_jump() {
+    use crate::bitmap::{bitmap_data::BitmapData, operations::get_pixel32};
+    gc_arena::arena::rootless_mutate(|mc| {
+        let (width, height) = (960, 560);
+        for columns in [false, true] {
+            let bitmap = BitmapData::new(mc, width, height, true, 0);
+            let mut renderer = renderer(false);
+            renderer.regional = true;
+            let handle = bitmap.bitmap_handle(mc, &mut renderer).unwrap();
+            let full = PixelRegion::for_whole_size(width, height);
+            bitmap.mark_gpu_dirty(mc, gpu_fill(&handle, full, [7, 9, 13, 255]), full);
+            for i in 0..width * height {
+                let (x, y) = if columns {
+                    (width - 1 - i / height, height - 1 - i % height)
+                } else {
+                    (i % width, i / width)
+                };
+                assert_eq!(
+                    get_pixel32(bitmap, &mut renderer, x, y).unwrap(),
+                    0xff07090d
+                );
+                if i == 33 {
+                    let len = renderer.reads.len();
+                    let point = PixelRegion::for_pixel(width / 2, height / 2);
+                    get_pixel32(bitmap, &mut renderer, point.x_min, point.y_min).unwrap();
+                    assert_eq!(
+                        &renderer.reads[len..],
+                        &[point],
+                        "an unrelated probe stays exact"
+                    );
+                }
+            }
+            assert!(bitmap.can_read(full));
+            assert!(
+                renderer.reads.len() <= 112,
+                "{} reads (columns={columns})",
+                renderer.reads.len()
+            );
+            assert!(
+                renderer
+                    .reads
+                    .iter()
+                    .all(|r| r.width() * r.height() <= 128 * 128)
+            );
+            assert_eq!(
+                renderer
+                    .reads
+                    .iter()
+                    .map(|r| r.width() * r.height())
+                    .sum::<u32>(),
+                width * height
+            );
+        }
+    });
+}
+
+#[test]
+fn native_bitmap_strided_scan_amortizes_reads_between_adjacent_tiles() {
+    use crate::bitmap::{bitmap_data::BitmapData, operations::get_pixel32};
+    gc_arena::arena::rootless_mutate(|mc| {
+        let mut renderer = renderer(false);
+        renderer.regional = true;
+        let bitmap = BitmapData::new(mc, 960, 560, true, 0);
+        let handle = bitmap.bitmap_handle(mc, &mut renderer).unwrap();
+        let full = PixelRegion::for_whole_size(960, 560);
+        bitmap.mark_gpu_dirty(mc, gpu_fill(&handle, full, [1, 2, 3, 255]), full);
+        for x in (4..960).step_by(8) {
+            for y in (4..560).step_by(8) {
+                assert_eq!(
+                    get_pixel32(bitmap, &mut renderer, x, y).unwrap(),
+                    0xff010203
+                );
+            }
+        }
+        assert!(
+            renderer.reads.len() < 100,
+            "{} readbacks",
+            renderer.reads.len()
+        );
+    });
+}
+
+#[test]
+fn native_bitmap_prefetch_can_yield_to_an_exact_read() {
+    use crate::bitmap::{bitmap_data::BitmapData, operations::get_pixel32};
+    gc_arena::arena::rootless_mutate(|mc| {
+        let mut renderer = renderer(false);
+        renderer.regional = true;
+        let bitmap = BitmapData::new(mc, 256, 128, true, 0);
+        let handle = bitmap.bitmap_handle(mc, &mut renderer).unwrap();
+        let full = PixelRegion::for_whole_size(256, 128);
+        bitmap.mark_gpu_dirty(mc, gpu_fill(&handle, full, [4, 5, 6, 255]), full);
+        for x in [0, 1] {
+            get_pixel32(bitmap, &mut renderer, x, 0).unwrap();
+        }
+        renderer.read_limit = Some(1);
+        assert_eq!(
+            get_pixel32(bitmap, &mut renderer, 32, 0).unwrap(),
+            0xff040506
+        );
+        assert!(renderer.health().check().is_ok());
+        assert!(bitmap.can_read(PixelRegion::for_pixel(32, 0)));
+        assert!(!bitmap.can_read(PixelRegion::for_pixel(33, 0)));
+        renderer.read_limit = Some(0);
+        assert!(get_pixel32(bitmap, &mut renderer, 33, 0).is_err());
+        assert!(renderer.health().check().is_err());
+    });
+}
+
+#[test]
+fn sparse_gpu_grid_preserves_cpu_writes_resets_on_gpu_mutation_and_keeps_bulk_reads_contiguous() {
+    use crate::bitmap::{
+        bitmap_data::BitmapData,
+        operations::{get_pixel32, set_pixel32},
+    };
+    gc_arena::arena::rootless_mutate(|mc| {
+        let mut renderer = grid_renderer();
+        let bitmap = BitmapData::new(mc, 255, 193, true, 0);
+        let handle = bitmap.bitmap_handle(mc, &mut renderer).unwrap();
+        let full = PixelRegion::for_whole_size(255, 193);
+        bitmap.mark_gpu_dirty(mc, gpu_fill(&handle, full, [1, 20, 33, 255]), full);
+        set_pixel32(mc, &mut renderer, bitmap, 164, 164, 0xffabcdef).unwrap();
+        for x in (4..255).step_by(8) {
+            for y in (4..193).step_by(8) {
+                let expected = if [x, y] == [164, 164] {
+                    0xffabcdef
+                } else {
+                    0xff011421
+                };
+                assert_eq!(get_pixel32(bitmap, &mut renderer, x, y).unwrap(), expected);
+            }
+        }
+        assert_eq!(renderer.sample_grids.as_ref().unwrap().len(), 1);
+        assert!(renderer.reads.len() <= 4);
+        // A sparse scan must not make thousands of holes in the authoritative region.
+        assert!(!bitmap.can_read(PixelRegion::for_pixel(172, 172)));
+        let point = PixelRegion::for_pixel(172, 172);
+        bitmap.mark_gpu_dirty(mc, gpu_fill(&handle, point, [3, 22, 44, 255]), point);
+        assert_eq!(
+            get_pixel32(bitmap, &mut renderer, 172, 172).unwrap(),
+            0xff03162c
+        );
+        let prior = renderer.reads.len();
+        let read = bitmap.sync(&mut renderer).unwrap();
+        assert_eq!(
+            u32::from(read.borrow().get_pixel32_raw(164, 164)),
+            0xffabcdef
+        );
+        assert!(renderer.reads.len() - prior < 32);
+    });
+}
+
+#[test]
+fn revisiting_a_sampled_grid_does_not_queue_another_readback() {
+    use crate::bitmap::{bitmap_data::BitmapData, operations::get_pixel32};
+    gc_arena::arena::rootless_mutate(|mc| {
+        let mut renderer = grid_renderer();
+        let bitmap = BitmapData::new(mc, 512, 70, true, 0);
+        let handle = bitmap.bitmap_handle(mc, &mut renderer).unwrap();
+        let region = PixelRegion::for_whole_size(512, 70);
+        bitmap.mark_gpu_dirty(mc, gpu_fill(&handle, region, [11, 33, 55, 255]), region);
+        // Each scan line crosses two 128-sample grids on the same bitmap version.
+        for y in (1..70).step_by(2) {
+            for x in (1..512).step_by(2) {
+                assert_eq!(
+                    get_pixel32(bitmap, &mut renderer, x, y).unwrap(),
+                    0xff0b2137
+                );
+            }
+        }
+        assert_eq!(renderer.sample_grids.as_ref().unwrap().len(), 2);
+    });
+}
+
+#[test]
+fn opaque_horizontal_grid_and_denied_prefetch_return_the_same_pixels() {
+    use crate::bitmap::{bitmap_data::BitmapData, operations::get_pixel32};
+    gc_arena::arena::rootless_mutate(|mc| {
+        for limit in [None, Some(32)] {
+            let mut renderer = grid_renderer();
+            renderer.read_limit = limit;
+            let bitmap = BitmapData::new(mc, 127, 129, false, 0);
+            let handle = bitmap.bitmap_handle(mc, &mut renderer).unwrap();
+            let region = PixelRegion::for_whole_size(127, 129);
+            bitmap.mark_gpu_dirty(mc, gpu_fill(&handle, region, [12, 23, 45, 112]), region);
+            for y in (1..129).step_by(4) {
+                for x in (3..127).step_by(4).rev() {
+                    assert_eq!(
+                        get_pixel32(bitmap, &mut renderer, x, y).unwrap(),
+                        0xff0c172d
+                    );
+                }
+            }
+            assert_eq!(renderer.sample_grids.as_ref().unwrap().len(), 1);
+            assert_eq!(
+                get_pixel32(bitmap, &mut renderer, 50, 28).unwrap(),
+                0xff0c172d
+            );
+            assert!(renderer.health().check().is_ok());
+        }
+    });
+}
+
+#[test]
+fn native_bitmap_scroll_uses_the_authoritative_source_and_preserves_edges() {
+    use crate::bitmap::{
+        bitmap_data::{BitmapData, Color},
+        operations::{scroll, set_pixel32},
+    };
+    gc_arena::arena::rootless_mutate(|mc| {
+        for gpu in [false, true] {
+            for (dx, dy) in [
+                (1, 0),
+                (-1, 0),
+                (0, 1),
+                (0, -1),
+                (1, -1),
+                (-1, 1),
+                (1, 1),
+                (-1, -1),
+            ] {
+                let mut colors: Vec<u32> = (1..=20).map(|n| 0xff000000 | n).collect();
+                let bitmap = BitmapData::new_with_pixels(
+                    mc,
+                    5,
+                    4,
+                    true,
+                    colors.iter().copied().map(Color::from).collect(),
+                );
+                let mut renderer = renderer(false);
+                renderer.regional = true;
+                if gpu {
+                    let handle = bitmap.bitmap_handle(mc, &mut renderer).unwrap();
+                    let region = PixelRegion::for_pixel(2, 1);
+                    bitmap.mark_gpu_dirty(mc, gpu_fill(&handle, region, [8, 9, 10, 255]), region);
+                    colors[7] = 0xff08090a;
+                }
+                set_pixel32(mc, &mut renderer, bitmap, 1, 2, 0xffaabbcc).unwrap();
+                colors[11] = 0xffaabbcc;
+                scroll(mc, &mut renderer, bitmap, dx, dy).unwrap();
+                assert!(
+                    renderer.reads.is_empty() && renderer.sync_reads == 0,
+                    "scroll read back its source"
+                );
+                assert_eq!(renderer.copies, usize::from(gpu));
+                assert_eq!(renderer.registrations, usize::from(gpu));
+                for (x, y) in [(i32::MIN, 0), (0, i32::MIN), (5, 0), (0, 4), (0, 0)] {
+                    scroll(mc, &mut renderer, bitmap, x, y).unwrap();
+                }
+                assert_eq!(renderer.copies, usize::from(gpu));
+                let read = bitmap.sync(&mut renderer).unwrap();
+                let pixels = read.borrow();
+                for y in 0..4 {
+                    for x in 0..5 {
+                        let (sx, sy) = (x - dx, y - dy);
+                        let index = if (0..5).contains(&sx) && (0..4).contains(&sy) {
+                            sy * 5 + sx
+                        } else {
+                            y * 5 + x
+                        };
+                        assert_eq!(
+                            u32::from(pixels.get_pixel32_raw(x as u32, y as u32)),
+                            colors[index as usize]
+                        );
+                    }
+                }
+            }
+        }
     });
 }
 

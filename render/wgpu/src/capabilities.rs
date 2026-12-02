@@ -14,6 +14,23 @@ pub(crate) fn compute_filters_requested() -> bool {
     std::env::var_os("RUFFLE_COMPUTE_FILTERS").as_deref() == Some("1".as_ref())
 }
 
+/// The gather reads an unorm sampled texture and writes one packed storage buffer.
+pub(crate) fn bitmap_grid_requested(adapter: &Adapter, limits: &Limits) -> bool {
+    std::env::var_os("RUFFLE_BITMAP_GRID").is_some_and(|v| v == "1")
+        && adapter.get_info().backend == wgpu::Backend::Vulkan
+        && adapter
+            .get_downlevel_capabilities()
+            .flags
+            .contains(DownlevelFlags::COMPUTE_SHADERS)
+        && limits.max_storage_buffers_per_shader_stage >= 1
+        && limits.max_storage_buffer_binding_size >= 65536
+        && limits.max_compute_invocations_per_workgroup >= 64
+        && limits.max_compute_workgroup_size_x >= 8
+        && limits.max_compute_workgroup_size_y >= 8
+        && limits.max_compute_workgroup_size_z >= 1
+        && limits.max_compute_workgroups_per_dimension >= 16
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum BitmapDraw {
     Direct,
@@ -131,6 +148,22 @@ pub fn device_descriptor(
             baseline.max_uniform_buffer_binding_size = available.max_uniform_buffer_binding_size;
             baseline.max_inter_stage_shader_variables = available.max_inter_stage_shader_variables;
             baseline.max_color_attachments = 4.min(available.max_color_attachments);
+            if bitmap_grid_requested(adapter, &available) {
+                baseline.max_storage_buffers_per_shader_stage =
+                    baseline.max_storage_buffers_per_shader_stage.max(1);
+                baseline.max_storage_buffer_binding_size =
+                    baseline.max_storage_buffer_binding_size.max(65536);
+                baseline.max_compute_invocations_per_workgroup =
+                    baseline.max_compute_invocations_per_workgroup.max(64);
+                baseline.max_compute_workgroup_size_x =
+                    baseline.max_compute_workgroup_size_x.max(8);
+                baseline.max_compute_workgroup_size_y =
+                    baseline.max_compute_workgroup_size_y.max(8);
+                baseline.max_compute_workgroup_size_z =
+                    baseline.max_compute_workgroup_size_z.max(1);
+                baseline.max_compute_workgroups_per_dimension =
+                    baseline.max_compute_workgroups_per_dimension.max(16);
+            }
             if compute_filters_requested()
                 && adapter
                     .get_downlevel_capabilities()

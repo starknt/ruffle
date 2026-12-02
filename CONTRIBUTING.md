@@ -41,7 +41,7 @@ We love new contributors! You can contribute to Ruffle in several ways:
 
 ### Test your favorite Flash content
 
-Try out your favorite SWF content in Ruffle and see how it works! Follow the instructions on the [Using Ruffle](https://github.com/ruffle-rs/ruffle/wiki/Using-Ruffle) page to get Ruffle for your desired platform. Run the SWF in the native desktop player.
+Open the SWF with a native host that embeds this fork. The Aola CLI accepts `aola play path/to/movie.swf`.
 
 If you encounter specific issues with content, please follow the guidelines on filing an issue.
 
@@ -59,7 +59,7 @@ For documentation in the code, we follow the [rustdoc](https://doc.rust-lang.org
 
 ### Fix interesting issues
 
-Try your hand at fixing [issues that are interesting to you](https://github.com/ruffle-rs/ruffle/issues). Follow the instructions on [building Ruffle](https://github.com/ruffle-rs/ruffle/wiki/Building-Ruffle), familiarize yourself with the [project layout](https://github.com/ruffle-rs/ruffle/wiki/Project-Layout), and use [SWF resources and decompilers](https://github.com/ruffle-rs/ruffle/wiki/Helpful-Resources) to help debug the issue.
+Try your hand at fixing [issues that are interesting to you](https://github.com/ruffle-rs/ruffle/issues). Follow the instructions on [building the engine](README.md#building-from-source), familiarize yourself with the [project layout](README.md#structure), and use [SWF resources and decompilers](https://github.com/ruffle-rs/ruffle/wiki/Helpful-Resources) to help debug the issue.
 
 You can also ask for mentoring on our [Discord server](https://discord.gg/ruffle).
 
@@ -69,14 +69,13 @@ There is still much Flash functionality that is unimplemented. Check for the ["u
 
 ## Debugging ActionScript Content
 
-To enable debug logging, set `RUST_LOG=warn,ruffle=info,ruffle_core=debug,avm_trace=info` and run Ruffle from the command line.
-This will also enable printing `trace()` statements.
+Start a host that supports `RUST_LOG` with `RUST_LOG=warn,ruffle_core=debug,avm_trace=info` to see engine debug logs. This filter also shows ActionScript `trace()` calls when the host routes them to `avm_trace`.
 
-Additionally, if you build Ruffle with `--features avm_debug` then you will activate a few more built-in debugging utilities inside Ruffle, listed below.
+Enable the `avm_debug` feature on the host's `ruffle_core` dependency to use the following engine debugging tools.
 
 ### Logging caught exceptions
 
-Some SWFs may catch and suppress exceptions, which can hide the fact that the SWF is trying to use an unimplemented definition. To log call caught exceptions, build ruffle with `--features avm_debug`.
+Some SWFs catch and suppress exceptions from unimplemented definitions. With `avm_debug` enabled, the engine logs caught exceptions.
 
 Caught exceptions will be logged as "Caught exception: <exception object>"
 Note that some SWFs throw and catch exceptions as part of their normal control flow, so a caught exception
@@ -103,8 +102,7 @@ The hotkey <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>V</kbd> dumps every variable insi
 This can be very useful to inspect the internal state of games and see, for example, if a coordinate is NaN, your lives
 are negative, or maybe an important object just didn't get initialized.
 
-This only works for AVM1. For AVM2 content, use the Debug Tools menu in the desktop player instead, which lets you
-inspect display objects and the properties of AVM2 objects.
+The variable dump covers AVM1.
 
 ### Render Tree Dumping
 
@@ -304,7 +302,6 @@ render: Fix incorrect rendering of gradients (close #23)
 
 * If applicable, prefix the first line with a tag indicating the relevant area of changes:
     * `core:`
-    * `desktop:`
     * `render:`
     * `avm1:`
     * `avm2:`

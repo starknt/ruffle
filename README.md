@@ -6,10 +6,7 @@
   <a href="https://discord.gg/ruffle"><img alt="Ruffle Discord" src="https://img.shields.io/discord/610531541889581066?label=&color=7389d8&labelColor=6a7ec2&logoColor=ffffff&logo=discord" /></a>
   <a href="https://crowdin.com/project/ruffle"><img alt="Ruffle translations" src="https://badges.crowdin.net/ruffle/localized.svg" /></a>
   <br />
-  <a href="https://flathub.org/apps/rs.ruffle.Ruffle"><img alt="Ruffle Flathub" src="https://img.shields.io/flathub/v/rs.ruffle.Ruffle?color=007acc&logo=flathub" /></a>
-  <a href="https://aur.archlinux.org/packages/ruffle-nightly-bin"><img alt="Ruffle AUR" src="https://img.shields.io/aur/version/ruffle-nightly-bin?logo=archlinux" /></a>
-  <br />
-  <strong><a href="https://ruffle.rs">website</a> | <a href="https://github.com/ruffle-rs/ruffle/releases">nightly builds</a> | <a href="https://github.com/ruffle-rs/ruffle/wiki">wiki</a></strong>
+  <strong><a href="https://ruffle.rs">website</a> | <a href="https://github.com/ruffle-rs/ruffle/wiki">wiki</a></strong>
 </p>
 
 # Ruffle
@@ -22,9 +19,7 @@ Ruffle is an Adobe Flash Player emulator written in the Rust programming languag
 * [Building from source](#building-from-source)
   * [Prerequisites](#prerequisites)
   * [Linux prerequisites](#linux-prerequisites)
-  * [Desktop](#desktop)
-    * [Build](#build)
-    * [macOS](#macos)
+  * [Engine libraries](#engine-libraries)
   * [Android](#android)
   * [Scanner](#scanner)
   * [Exporter](#exporter)
@@ -40,9 +35,7 @@ Ruffle supports ActionScript 1, 2 and 3 pretty well, but it's still not finished
 
 ## Using Ruffle
 
-Open a SWF with the desktop player, or run `cargo run --release -p ruffle_desktop -- path/to/movie.swf`.
-
-For more detailed instructions, see our [wiki page](https://github.com/ruffle-rs/ruffle/wiki/Using-Ruffle).
+The [Aola native host](https://github.com/starknt/aola-star) embeds this fork on desktop and Android. Use its `aola play path/to/movie.swf` command to play a local movie.
 
 ## Building from source
 
@@ -57,46 +50,21 @@ The following are typical dependencies for Linux:
 
 * Ubuntu/Debian:
   ```shell
-  sudo apt install pkg-config libasound2-dev libudev-dev libfontconfig-dev libfreetype6-dev libssl-dev default-jre-headless g++
+  sudo apt install pkg-config libasound2-dev libfontconfig-dev libfreetype6-dev libssl-dev default-jre-headless g++
   ```
 
 * Fedora/RHEL:
   ```shell
-  sudo dnf install pkgconf-pkg-config alsa-lib-devel systemd-devel fontconfig-devel freetype-devel openssl-devel java-latest-openjdk-headless gcc-c++
+  sudo dnf install pkgconf-pkg-config alsa-lib-devel fontconfig-devel freetype-devel openssl-devel java-latest-openjdk-headless gcc-c++
   ```
 
-### Desktop
+### Engine libraries
 
-#### Build
-
-Use the following command to build and run the desktop app:
-
-`cargo run --release --package=ruffle_desktop`
-
-To run a specific SWF file, pass the SWF path as an argument:
-
-`cargo run --release --package=ruffle_desktop -- test.swf`
-
-To build in debug mode, simply omit `--release` from the command.
-
-Desktop has a few optional features which you can specify via `--features`, comma separated:
-
-* `tracy`: Enables profiling to [Tracy](https://github.com/wolfpld/tracy). You may need to expand the log filter to see everything, e.g. `RUST_LOG="warn,ruffle=debug"`
-* `tracy_images`: Enables Tracy frame captures. Implies `tracy`.
-* `tracy_avm`: Enables profiling AVM execution with Tracy. Implies `tracy`.
-* `render_debug_labels`: Enables debug labels during rendering, useful for debugging graphics with [renderdoc](https://renderdoc.org/) or similar.
-
-#### macOS
-
-Ruffle desktop can be built from our [Homebrew Tap](https://github.com/ruffle-rs/homebrew-ruffle/):
-
-`brew install --HEAD ruffle-rs/ruffle/ruffle`
-
-_Note: because it is HEAD-only, you'll need to run `brew upgrade --fetch-HEAD ruffle` each time you want to update._
+From the workspace root, `cargo build --release --locked` builds the emulator core and the native wgpu renderer.
 
 ### Android
 
-Follow the [instructions](https://github.com/ruffle-rs/ruffle-android/blob/main/CONTRIBUTING.md#building-from-source) in the `ruffle-android` project for building the Android application of Ruffle.
+Follow the [Android build instructions](https://github.com/ruffle-rs/ruffle-android/blob/main/CONTRIBUTING.md#building-from-source) in the `ruffle-android` project.
 
 ### Scanner
 
@@ -118,7 +86,6 @@ This currently requires hardware acceleration, but can be run headless (with no 
 
 - `core` - core emulator and common code
 - `swf` - SWF and ActionScript parser
-- `desktop` - desktop client (uses `wgpu-rs`)
 - `render` - shared rendering code and the native wgpu backend
 - `video` - video decoding backends
 - `flv` - Flash Video decoder

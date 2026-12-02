@@ -120,7 +120,7 @@ fn replace_during_import(replace_root: bool) {
         std::fs::write(dir.path().join(name), &library).unwrap();
     }
     let (release, wait) = oneshot::channel();
-    let mut session = crate::PlayerBuilder::new()
+    let mut session = crate::loader::file_loader_fixture()
         .with_movie(importing_movie(&path, "old.swf", 7))
         .with_navigator(DelayedImport {
             files: FileNavigator::default(),
@@ -187,4 +187,40 @@ fn root_replacement_during_import() {
 #[test]
 fn clip_replacement_during_independent_imports() {
     replace_during_import(false);
+}
+
+#[test]
+fn delivered_import_waits_for_preload_service_before_releasing_its_parent() {
+    use crate::scheduler::{FrameScheduler, Work};
+    use std::time::{Duration, Instant};
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("library.swf"),
+        swf(&[swf::Tag::ShowFrame], 7),
+    )
+    .unwrap();
+    let mut session = crate::loader::file_loader_fixture()
+        .with_movie(importing_movie(
+            &dir.path().join("test.swf"),
+            "library.swf",
+            7,
+        ))
+        .with_navigator(FileNavigator::default())
+        .build_session();
+    let period = Duration::from_millis(16);
+    let mut clock = FrameScheduler::new(period);
+    let expired = clock.begin_wake(Instant::now() - 2 * period);
+    {
+        let mut player = session.lock().unwrap();
+        player.set_frame_budget(expired.clone());
+        assert!(!player.preload(&mut ExecutionLimit::none()));
+    }
+    session.poll_tasks();
+    session.lock().unwrap().mutate_with_update_context(|uc| {
+        let root = uc.stage.root_clip().unwrap().as_movie_clip().unwrap();
+        assert!(root.0.shared.get().preload_progress.awaiting_import.get());
+    });
+    assert!(expired.usage(Work::Preload).denied > 0);
+    assert!(session.lock().unwrap().preload(&mut ExecutionLimit::none()));
 }

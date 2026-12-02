@@ -71,6 +71,7 @@ pub use ruffle_common::duration::FloatDuration;
 pub use ruffle_memory as memory;
 pub use ruffle_render::backend::FrameOutcome;
 pub use ruffle_render::backend::ViewportDimensions;
+pub use ruffle_scheduler as scheduler;
 pub use swf;
 pub use swf::Color;
 pub use ttf_parser;

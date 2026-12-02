@@ -98,6 +98,9 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
         commands: CommandList,
         cache_entries: Vec<BitmapCacheEntry>,
     ) -> Result<Option<FramePacket>, RenderFailure> {
+        // Reliable cache passes share the ordered stream with the final picture.
+        // A synchronous dependency can flush a recorded prefix before dispatch.
+        self.active_frame.command_encoder.raw.defer_passes();
         self.capture_stage(clear, commands, cache_entries, true)
     }
 
@@ -116,7 +119,7 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
         // stay on the ordered encoder even if the final picture has to wait.
         {
             let _timer = native_time(NativePhase::StageCacheEncode);
-            self.encode_stage_caches(cache_entries)?;
+            self.encode_stage_caches(cache_entries, true)?;
         }
         let route = self.stage_draw_route(&commands, self.target.format());
         let prepared = {
@@ -198,6 +201,7 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
         packet: FramePacket,
     ) -> Result<(crate::gpu_resources::StageWork, T::Frame), RenderFailure> {
         let frame = self.packet_output(&packet)?;
+        self.active_frame.command_encoder.record().defer_passes();
         self.draw_packet(&frame, packet)?;
         Ok((self.take_stage_encoder()?.into_stage_work()?, frame))
     }
@@ -360,6 +364,7 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
         self.encode_stage_draw(&saved.1, clear, commands, "Preserve stage pixels".into())?;
         if submit_before_return {
             self.active_frame.submit_direct(&self.descriptors)?;
+            ruffle_render::profile::work(|w| w.submit_stage_preserve += 1);
         }
         Ok(saved)
     }
@@ -376,12 +381,19 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
     fn encode_stage_caches(
         &mut self,
         cache_entries: Vec<BitmapCacheEntry>,
+        packet: bool,
     ) -> Result<(), RenderFailure> {
         self.descriptors.runtime.check_health()?;
-        if let Some(tiles) = &mut self.filtered_tiles {
-            tiles.begin_frame();
+        let repeated_tiles = self
+            .filtered_tiles
+            .as_mut()
+            .is_some_and(|tiles| tiles.begin_frame());
+        self.surface.repeated_tiles =
+            packet && self.descriptors.backend == wgpu::Backend::Vulkan && repeated_tiles;
+        if let Some(bitmaps) = &self.retained_bitmaps {
+            bitmaps.begin_frame(self.surface.repeated_tiles);
         }
-        if let Some(inputs) = &self.descriptors.blend_inputs {
+        if let Some(inputs) = self.descriptors.blend_inputs.get() {
             inputs.begin_frame();
         }
         self.surface.display = self
@@ -481,7 +493,10 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
                 texture.texture.format(),
             )?
             .with_origin([input.x, input.y])
-            .with_display(display.clone());
+            .with_stage_options(
+                display.clone(),
+                offscreen_quality.is_none() && self.surface.repeated_tiles,
+            );
             let mut graph = crate::graph_encoder::GraphEncoder::from_prepared(
                 self,
                 prepared,
@@ -755,6 +770,7 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
         self.last_submission = Some(index);
         self.active_frame.staging_belt.recall();
         ruffle_render::profile::submitted();
+        ruffle_render::profile::work(|w| w.submit_stage += 1);
         self.collect_gpu_samples();
 
         self.descriptors.runtime.check_health()
@@ -770,7 +786,7 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
             ruffle_render::profile::time(ruffle_render::profile::Phase::RenderBackend);
         let frame_output = self.take_stage_output()?;
         self.pending_stage = None;
-        self.encode_stage_caches(cache_entries)?;
+        self.encode_stage_caches(cache_entries, false)?;
         let graph = if self.owned_frames || self.stage_projection().is_some() {
             // An immediately consumed, resident-only list may borrow its VM
             // pages until this call returns. Queued packets always own theirs.

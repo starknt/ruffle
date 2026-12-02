@@ -79,10 +79,12 @@ pub fn remove_event_listener<'gc>(
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
-    let dispatch_list = dispatch_list(activation, this)?;
     let event_type = args.get_string(activation, 0);
     let listener = args.get_function(activation, 1, "listener")?;
     let use_capture = args.get_bool(2);
+    let Some(dispatch_list) = this.get_slot(slots::DISPATCH_LIST).as_object() else {
+        return Ok(Value::Undefined);
+    };
 
     dispatch_list
         .as_dispatch_mut(activation.gc())
@@ -109,16 +111,8 @@ pub fn has_event_listener<'gc>(
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
-    let dispatch_list = dispatch_list(activation, this)?;
     let event_type = args.get_string(activation, 0);
-
-    let does_have = dispatch_list
-        .as_dispatch_mut(activation.gc())
-        .expect("Internal properties should have what I put in them")
-        .has_event_listener(event_type)
-        .into();
-
-    Ok(does_have)
+    Ok(events::has_listener(this, event_type).into())
 }
 
 /// Implements `EventDispatcher.willTrigger`.
@@ -129,14 +123,8 @@ pub fn will_trigger<'gc>(
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
-    let dispatch_list = dispatch_list(activation, this)?;
     let event_type = args.get_string(activation, 0);
-
-    if dispatch_list
-        .as_dispatch_mut(activation.gc())
-        .expect("Internal properties should have what I put in them")
-        .has_event_listener(event_type)
-    {
+    if events::has_listener(this, event_type) {
         return Ok(true.into());
     }
 

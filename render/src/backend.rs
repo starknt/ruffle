@@ -230,6 +230,11 @@ pub trait RenderBackend: Any {
 
     fn trim_static_shapes(&mut self) {}
 
+    /// Record movie and content identity only when a backend uses it.
+    fn wants_bitmap_symbol_identity(&self) -> bool {
+        crate::profile::enabled()
+    }
+
     fn cache_immutable_bitmap(&mut self, _bitmap: &BitmapHandle) -> bool {
         false
     }
@@ -317,6 +322,20 @@ pub trait RenderBackend: Any {
     /// sync token. Chained copies require this capability to cover older writes.
     fn supports_bitmap_region_readback(&self) -> bool {
         false
+    }
+
+    fn supports_bitmap_grid(&self) -> bool {
+        false
+    }
+
+    /// Gather premultiplied RGBA texels in grid order. Return None if the
+    /// optional storage is unavailable; the caller can still read one pixel.
+    fn read_bitmap_grid(
+        &mut self,
+        _handle: &BitmapHandle,
+        _grid: crate::bitmap::PixelGrid,
+    ) -> Result<Option<Vec<u8>>, RenderFailure> {
+        Ok(None)
     }
 
     /// Read the current GPU pixels in exactly this region, without consuming a

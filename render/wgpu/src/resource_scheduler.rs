@@ -10,8 +10,19 @@ pub enum ReclaimClass {
     Idle = 0,
     Cache = 1,
 }
+/// Recently reused reconstructible pixels may survive ordinary cache churn.
+/// Both kinds stay reclaimable under pressure and use the same byte tickets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum EvictionOrder {
+    Normal(u64),
+    RecentlyReused(u64),
+}
+
 pub trait Reclaim: Send + Sync {
     fn oldest(&self) -> Option<u64>;
+    fn eviction_order(&self) -> Option<EvictionOrder> {
+        self.oldest().map(EvictionOrder::Normal)
+    }
     fn evict_oldest(&self) -> bool;
 }
 struct State {
@@ -152,7 +163,7 @@ impl ResourceScheduler {
         while let Some((index, _)) = hooks
             .iter()
             .enumerate()
-            .filter_map(|(index, hook)| hook.oldest().map(|age| (index, age)))
+            .filter_map(|(index, hook)| hook.eviction_order().map(|order| (index, order)))
             .min_by_key(|&(_, age)| age)
         {
             // A checkout can win between oldest() and evict_oldest(). Let
@@ -174,6 +185,42 @@ impl ResourceScheduler {
 mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn queue_progress_is_independent_of_cache_admission() {
+        use crate::gpu_runtime::{GpuBudgetConfig, GpuRuntime};
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let runtime = GpuRuntime::new(GpuBudgetConfig::for_adapter(
+            wgpu::DeviceType::IntegratedGpu,
+            false,
+        ))
+        .unwrap();
+        let first = runtime.register_submission([]).unwrap();
+        let lock = runtime.scheduler().0.state.lock().unwrap();
+        std::thread::scope(|scope| {
+            let (started, start) = mpsc::channel();
+            let (answer, result) = mpsc::channel();
+            let worker = &runtime;
+            scope.spawn(move || {
+                started.send(()).unwrap();
+                answer.send(worker.submission_progress()).unwrap();
+            });
+            start.recv().unwrap();
+            let progress = result.recv_timeout(Duration::from_secs(1));
+            drop(lock);
+            assert_eq!(
+                progress.expect("queue waited for the cache admission lock"),
+                (first.sequence(), 0)
+            );
+        });
+        assert!(runtime.complete_submission(first));
+        assert_eq!(
+            runtime.submission_progress(),
+            (first.sequence(), first.sequence())
+        );
+    }
 
     struct Cache(Mutex<Vec<(u64, CacheTicket)>>);
     impl Reclaim for Cache {

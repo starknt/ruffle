@@ -171,8 +171,22 @@ impl Default for Pacing {
     }
 }
 
+/// Object accounting at the end of the most recently completed sweep. New
+/// allocations during sweeping may still be present until the next cycle.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CompletedCycle {
+    pub number: u64,
+    pub objects: usize,
+    pub bytes: usize,
+    /// Surviving entries actually visited during the sweep, including weak entries.
+    pub remembered: usize,
+    pub allocated: usize,
+    pub freed: usize,
+}
+
 #[derive(Debug, Default)]
 struct MetricsInner {
+    last_completed: Cell<CompletedCycle>,
     pacing: Cell<Pacing>,
 
     total_gcs: Cell<usize>,
@@ -275,7 +289,20 @@ impl Metrics {
         (cycle_debits - cycle_credits).max(0.0)
     }
 
+    /// A zero cycle number means no sweep has finished yet.
+    pub fn last_completed_cycle(&self) -> CompletedCycle {
+        self.0.last_completed.get()
+    }
+
     pub(crate) fn finish_cycle(&self, reset_debt: bool) {
+        self.0.last_completed.set(CompletedCycle {
+            number: self.0.last_completed.get().number.saturating_add(1),
+            objects: self.total_gc_count(),
+            bytes: self.total_gc_bytes(),
+            allocated: self.0.allocated_gcs.get(),
+            remembered: self.0.remembered_gcs.get(),
+            freed: self.0.freed_gcs.get(),
+        });
         let pacing = self.0.pacing.get();
         let remembered_count = self.0.remembered_gcs.get();
         let wakeup_amount =

@@ -33,6 +33,9 @@ impl Coverage {
     pub fn bounds(&self) -> PixelRegion {
         self.bounds
     }
+    pub fn pixel_count(&self) -> u64 {
+        self.pixels
+    }
     pub fn is_empty(&self) -> bool {
         self.bounds.is_empty()
     }
@@ -125,11 +128,19 @@ impl Coverage {
     }
     pub fn intersects(&self, region: PixelRegion) -> bool {
         let region = intersection(region, self.bounds);
-        if region.is_empty() {
-            return false;
-        }
+        !region.is_empty() && self.has_bits(region, true)
+    }
+
+    /// Whether every pixel of this non-empty region belongs to this version.
+    pub fn covers(&self, region: PixelRegion) -> bool {
+        !region.is_empty()
+            && intersection(region, self.bounds) == region
+            && !self.has_bits(region, false)
+    }
+
+    fn has_bits(&self, region: PixelRegion, covered: bool) -> bool {
         let Some(mask) = &self.mask else {
-            return true;
+            return covered;
         };
         let stride = self.width.div_ceil(64) as usize;
         for y in region.y_min..region.y_max {
@@ -137,7 +148,8 @@ impl Coverage {
                 let left = region.x_min.saturating_sub(word * 64);
                 let right = (region.x_max - word * 64).min(64);
                 let bits = (!0u64 << left) & (!0u64 >> (64 - right));
-                if mask[y as usize * stride + word as usize] & bits != 0 {
+                let value = mask[y as usize * stride + word as usize];
+                if (if covered { value } else { !value }) & bits != 0 {
                     return true;
                 }
             }
@@ -197,9 +209,10 @@ impl Coverage {
         if bounds.is_empty() {
             return Ok(());
         }
-        let Some(mask) = &self.mask else {
+        if !self.has_bits(bounds, false) {
             return visit(bounds);
-        };
+        }
+        let mask = self.mask.as_ref().expect("partial coverage has a mask");
         let stride = self.width.div_ceil(64) as usize;
         let mut active = BTreeMap::<(u32, u32), PixelRegion>::new();
         for y in bounds.y_min..bounds.y_max {

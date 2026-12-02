@@ -538,6 +538,12 @@ impl GpuRuntime {
         self.0.config
     }
 
+    pub(crate) fn optional_allocation_fits(&self, bytes: u64, resources: usize) -> bool {
+        let ledger = self.0.ledger();
+        ledger.stats.total_bytes.saturating_add(bytes) <= self.0.config.soft_limit
+            && ledger.stats.resources.saturating_add(resources) <= self.0.config.resource_limit
+    }
+
     pub(crate) fn reserve_payload(
         &self,
         kind: PayloadKind,
@@ -718,6 +724,12 @@ impl GpuRuntime {
             worker_peak_bytes: work.peak_bytes,
             worker_submitted: work.submitted,
         }
+    }
+
+    pub(crate) fn submission_progress(&self) -> (u64, u64) {
+        let ledger = self.0.ledger();
+        let stats = &ledger.stats;
+        (stats.submitted, stats.completed)
     }
 
     pub fn stats(&self) -> GpuMemoryStats {
@@ -1052,6 +1064,12 @@ pub struct ResourceLease(Arc<Allocation>);
 /// The host can hold a stage image across a resize and through the final
 /// consumer submission. Count its storage once even with overlapping readers.
 pub struct HostSample(ResourceLease);
+
+impl HostSample {
+    pub fn resource(&self) -> &ResourceLease {
+        &self.0
+    }
+}
 
 impl Drop for HostSample {
     fn drop(&mut self) {

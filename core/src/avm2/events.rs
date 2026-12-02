@@ -7,8 +7,11 @@ use crate::avm2::globals::slots::flash_events_event_dispatcher as slots;
 use crate::avm2::object::{EventObject, FunctionObject, Object, TObject as _};
 use crate::display_object::TDisplayObject;
 use crate::string::AvmString;
+use either::Either;
 use gc_arena::Collect;
-use std::collections::{BTreeMap, HashMap};
+use smallvec::SmallVec;
+use std::cell::Ref;
+use std::collections::{HashMap, hash_map::Entry};
 use std::hash::{BuildHasher, Hash, Hasher};
 use std::time::{Duration, Instant};
 
@@ -252,46 +255,47 @@ impl<'gc> Event<'gc> {
 /// A set of handlers organized by event type, priority, and order added.
 #[derive(Clone, Collect)]
 #[collect(no_drop)]
-pub struct DispatchList<'gc>(
-    HashMap<EventMapKey<'gc>, BTreeMap<i32, Vec<EventHandler<'gc>>>, EventMapBuildHasher>,
-    Option<(i32, bool)>,
-);
+pub struct DispatchList<'gc> {
+    listeners: ListenerTypes<'gc>,
+    timer: Option<(i32, bool)>,
+}
+
+type EventHandlers<'gc> = SmallVec<[EventHandler<'gc>; 1]>;
+
+#[derive(Clone, Collect)]
+#[collect(no_drop)]
+enum ListenerTypes<'gc> {
+    Inline(Option<(EventMapKey<'gc>, EventHandlers<'gc>)>),
+    Indexed(HashMap<EventMapKey<'gc>, EventHandlers<'gc>, EventMapBuildHasher>),
+}
 
 impl<'gc> DispatchList<'gc> {
     /// Construct a new dispatch list.
     pub fn new() -> Self {
-        Self(Default::default(), None)
+        Self {
+            listeners: ListenerTypes::Inline(None),
+            timer: None,
+        }
     }
 
     /// Get all of the event handlers for a given event type, if such a type
     /// exists.
-    fn get_event(&self, event: AvmString<'gc>) -> Option<&BTreeMap<i32, Vec<EventHandler<'gc>>>> {
-        self.0.get(&EventMapKey(event))
+    fn get_event(&self, event: AvmString<'gc>) -> Option<&EventHandlers<'gc>> {
+        let key = EventMapKey(event);
+        match &self.listeners {
+            ListenerTypes::Inline(entry) => {
+                let (name, handlers) = entry.as_ref()?;
+                (*name == key).then_some(handlers)
+            }
+            ListenerTypes::Indexed(map) => map.get(&key),
+        }
     }
 
-    /// Get all of the event handlers for a given event type, for mutation.
-    ///
-    /// If the event type does not exist, it will be added to the dispatch
-    /// list.
-    fn get_event_mut(
-        &mut self,
-        event: AvmString<'gc>,
-    ) -> &mut BTreeMap<i32, Vec<EventHandler<'gc>>> {
-        self.0.entry(EventMapKey(event)).or_default()
-    }
-
-    /// Get a single priority level of event handlers for a given event type,
-    /// for mutation.
-    fn get_event_priority_mut(
-        &mut self,
-        event: AvmString<'gc>,
-        priority: i32,
-    ) -> &mut Vec<EventHandler<'gc>> {
-        self.0
-            .entry(EventMapKey(event))
-            .or_default()
-            .entry(priority)
-            .or_default()
+    fn event_types(&self) -> impl Iterator<Item = (&EventMapKey<'gc>, &EventHandlers<'gc>)> {
+        match &self.listeners {
+            ListenerTypes::Inline(entry) => Either::Left(entry.iter().map(|(k, v)| (k, v))),
+            ListenerTypes::Indexed(map) => Either::Right(map.iter()),
+        }
     }
 
     /// Add an event handler to this dispatch list.
@@ -308,19 +312,35 @@ impl<'gc> DispatchList<'gc> {
         use_capture: bool,
         wall_clock: bool,
     ) {
-        let mut new_handler = EventHandler::new(handler, use_capture);
-        new_handler.wall_clock = wall_clock;
-
-        if let Some(event_sheaf) = self.get_event(event) {
-            for other_set in event_sheaf.values() {
-                if other_set.contains(&new_handler) {
-                    return;
-                }
-            }
+        let key = EventMapKey(event);
+        // Allocate the hash index only when a second distinct event name arrives.
+        if let ListenerTypes::Inline(entry) = &mut self.listeners
+            && let Some((old_name, handlers)) = entry.take_if(|(name, _)| *name != key)
+        {
+            let mut indexed = HashMap::default();
+            indexed.insert(old_name, handlers);
+            self.listeners = ListenerTypes::Indexed(indexed);
         }
-
-        self.get_event_priority_mut(event, priority)
-            .push(new_handler);
+        let handlers = match &mut self.listeners {
+            ListenerTypes::Inline(entry) => {
+                &mut entry.get_or_insert_with(|| (key, SmallVec::new())).1
+            }
+            ListenerTypes::Indexed(map) => map.entry(key).or_default(),
+        };
+        if handlers.iter().any(|h| h.matches(handler, use_capture)) {
+            return;
+        }
+        // Equal-priority callbacks run in registration order.
+        let index = handlers.partition_point(|h| h.priority >= priority);
+        handlers.insert(
+            index,
+            EventHandler {
+                handler,
+                priority,
+                wall_clock,
+                use_capture,
+            },
+        );
     }
 
     /// Remove an event handler from this dispatch list.
@@ -333,45 +353,60 @@ impl<'gc> DispatchList<'gc> {
         handler: FunctionObject<'gc>,
         use_capture: bool,
     ) {
-        let old_handler = EventHandler::new(handler, use_capture);
-
-        for set in self.get_event_mut(event).values_mut() {
-            if let Some(pos) = set.iter().position(|h| *h == old_handler) {
-                set.remove(pos);
+        let key = EventMapKey(event);
+        let remove = |handlers: &mut EventHandlers<'gc>| {
+            if let Some(pos) = handlers
+                .iter()
+                .position(|h| h.matches(handler, use_capture))
+            {
+                handlers.remove(pos);
+                // Release storage after a burst, without reallocating on each
+                // removal or when a second listener repeatedly comes and goes.
+                if handlers.capacity() >= 8 && handlers.len() <= handlers.capacity() / 4 {
+                    handlers.shrink_to_fit();
+                }
+            }
+            handlers.is_empty()
+        };
+        match &mut self.listeners {
+            ListenerTypes::Inline(entry) => {
+                entry.take_if(|(name, handlers)| *name == key && remove(handlers));
+            }
+            ListenerTypes::Indexed(map) => {
+                if let Entry::Occupied(mut entry) = map.entry(key)
+                    && remove(entry.get_mut())
+                {
+                    entry.remove();
+                    if map.is_empty() {
+                        self.listeners = ListenerTypes::Inline(None);
+                    }
+                }
             }
         }
     }
 
     /// Determine if there are any event listeners in this dispatch list.
     pub fn has_event_listener(&self, event: AvmString<'gc>) -> bool {
-        if let Some(event_sheaf) = self.get_event(event) {
-            for set in event_sheaf.values() {
-                if !set.is_empty() {
-                    return true;
-                }
-            }
-        }
-
-        false
+        self.get_event(event).is_some()
     }
 
     /// Timer.onUpdate is shared playerglobal code; inspect the listeners on this exact instance.
     pub fn bind_timer(&mut self, id: i32, origin: bool) {
-        self.1 = Some((id, origin));
+        self.timer = Some((id, origin));
     }
     pub fn active_timer_clock(&self) -> Option<(i32, bool, bool)> {
-        let (id, origin) = self.1?;
+        let (id, origin) = self.timer?;
         let (wall, game) = self.timer_clocks();
         Some((id, origin || wall, (origin || wall) && game))
     }
     pub fn timer_clocks(&self) -> (bool, bool) {
         let mut wall = false;
         let mut game = false;
-        for (name, levels) in &self.0 {
+        for (name, handlers) in self.event_types() {
             if name.0.as_wstr() != b"timer" && name.0.as_wstr() != b"timerComplete" {
                 continue;
             }
-            for handler in levels.values().flatten() {
+            for handler in handlers {
                 if handler.wall_clock {
                     wall = true;
                 } else {
@@ -391,14 +426,13 @@ impl<'gc> DispatchList<'gc> {
     /// capture phase, or handlers that execute during the bubble and target
     /// phases.
     pub fn iter_event_handlers<'a>(
-        &'a mut self,
+        &'a self,
         event: AvmString<'gc>,
         use_capture: bool,
     ) -> impl 'a + Iterator<Item = (FunctionObject<'gc>, bool)> {
-        self.get_event_mut(event)
-            .iter()
-            .rev()
-            .flat_map(|(_p, v)| v.iter())
+        self.get_event(event)
+            .into_iter()
+            .flatten()
             .filter(move |eh| eh.use_capture == use_capture)
             .map(|eh| (eh.handler, eh.wall_clock))
     }
@@ -416,6 +450,7 @@ impl Default for DispatchList<'_> {
 struct EventHandler<'gc> {
     /// The event handler to call.
     handler: FunctionObject<'gc>,
+    priority: i32,
     wall_clock: bool,
 
     /// Indicates if this handler should only be called for capturing events
@@ -425,28 +460,8 @@ struct EventHandler<'gc> {
 }
 
 impl<'gc> EventHandler<'gc> {
-    fn new(handler: FunctionObject<'gc>, use_capture: bool) -> Self {
-        Self {
-            handler,
-            wall_clock: false,
-            use_capture,
-        }
-    }
-}
-
-impl PartialEq for EventHandler<'_> {
-    fn eq(&self, rhs: &Self) -> bool {
-        self.use_capture == rhs.use_capture
-            && std::ptr::eq(self.handler.as_ptr(), rhs.handler.as_ptr())
-    }
-}
-
-impl Eq for EventHandler<'_> {}
-
-impl Hash for EventHandler<'_> {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.use_capture.hash(state);
-        self.handler.as_ptr().hash(state);
+    fn matches(&self, handler: FunctionObject<'gc>, use_capture: bool) -> bool {
+        self.use_capture == use_capture && std::ptr::eq(self.handler.as_ptr(), handler.as_ptr())
     }
 }
 
@@ -465,6 +480,55 @@ pub fn parent_of(target: Object<'_>) -> Option<Object<'_>> {
     }
 
     None
+}
+
+fn listeners<'gc>(dispatcher: Object<'gc>) -> Option<Ref<'gc, DispatchList<'gc>>> {
+    let object = dispatcher.get_slot(slots::DISPATCH_LIST).as_object()?;
+    Some(
+        object
+            .as_dispatch_object()
+            .expect("Invalid event dispatch list")
+            .dispatch(),
+    )
+}
+
+pub(super) fn has_listener<'gc>(dispatcher: Object<'gc>, name: AvmString<'gc>) -> bool {
+    listeners(dispatcher).is_some_and(|list| list.has_event_listener(name))
+}
+
+fn dispatch_target(dispatcher: Object<'_>) -> Object<'_> {
+    dispatcher
+        .get_slot(slots::TARGET)
+        .as_object()
+        .unwrap_or(dispatcher)
+}
+
+fn ancestors<'gc>(target: Object<'gc>) -> impl Iterator<Item = Object<'gc>> {
+    // A button can already have a parent DisplayObject while that parent's
+    // ActionScript object is still being constructed. Continue past it.
+    let parent = target
+        .as_display_object()
+        .and_then(|object| object.parent());
+    std::iter::successors(parent, |object| object.parent())
+        .filter_map(|object| object.object2().map(Into::into))
+}
+
+/// Native display-list events have no script reference before dispatch.
+/// Check the live hierarchy afresh, including possible capturing ancestors
+/// of non-bubbling events. The ordinary dispatcher handles every callback.
+pub(crate) fn dispatch_display_list_event<'gc>(
+    context: &mut crate::context::UpdateContext<'gc>,
+    dispatcher: Object<'gc>,
+    name: AvmString<'gc>,
+    bubbles: bool,
+) {
+    if context.avm2.show_debug_output()
+        || has_listener(dispatcher, name)
+        || ancestors(dispatch_target(dispatcher)).any(|parent| has_listener(parent, name))
+    {
+        let event = EventObject::bare_event_with_type(context, name, bubbles, false);
+        Avm2::dispatch_event(context, event, dispatcher);
+    }
 }
 
 /// Call all of the event handlers on a given target.
@@ -487,30 +551,19 @@ fn dispatch_event_to_target<'gc>(
         event.event().event_type(),
     );
 
-    let dispatch_list = dispatcher.get_slot(slots::DISPATCH_LIST).as_object();
-
-    if dispatch_list.is_none() {
-        // Objects with no dispatch list act as if they had an empty one
+    let Some(list) = listeners(dispatcher) else {
+        return;
+    };
+    let name = event.event().event_type();
+    let use_capture = event.event().phase() == EventPhase::Capturing;
+    let handlers: SmallVec<[_; 1]> = list.iter_event_handlers(name, use_capture).collect();
+    drop(list);
+    if handlers.is_empty() {
         return;
     }
-
-    let dispatch_list = dispatch_list.unwrap();
-
     let mut evtmut = event.event_mut(activation.gc());
-    let name = evtmut.event_type();
-    let use_capture = evtmut.phase() == EventPhase::Capturing;
-
-    let handlers: Vec<_> = dispatch_list
-        .as_dispatch_mut(activation.gc())
-        .expect("Internal dispatch list is missing during dispatch!")
-        .iter_event_handlers(name, use_capture)
-        .collect();
-
-    if !handlers.is_empty() {
-        evtmut.set_target(real_target);
-        evtmut.set_current_target(current_target);
-    }
-
+    evtmut.set_target(real_target);
+    evtmut.set_current_target(current_target);
     drop(evtmut);
 
     if simulate_dispatch {
@@ -569,20 +622,8 @@ pub fn dispatch_event<'gc>(
     event: EventObject<'gc>,
     simulate_dispatch: bool,
 ) -> bool {
-    let target = this.get_slot(slots::TARGET).as_object().unwrap_or(this);
-
-    let mut ancestor_list = Vec::new();
-    // Edge case - during button construction, we fire bubbling events for objects
-    // that are in the hierarchy (and have `DisplayObject.stage` return the actual stage),
-    // but do not yet have their *parent* object constructed. As a result, we walk through
-    // the parent DisplayObject hierarchy, only adding ancestors that have objects constructed.
-    let mut parent = target.as_display_object().and_then(|dobj| dobj.parent());
-    while let Some(parent_dobj) = parent {
-        if let Some(parent_obj) = parent_dobj.object2() {
-            ancestor_list.push(parent_obj.into());
-        }
-        parent = parent_dobj.parent();
-    }
+    let target = dispatch_target(this);
+    let ancestor_list: Vec<_> = ancestors(target).collect();
 
     event
         .event_mut(activation.gc())
@@ -651,4 +692,163 @@ pub fn broadcast_event<'gc>(
         .set_phase(EventPhase::AtTarget);
 
     dispatch_event_to_target(activation, this, target, target, event, false);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        PlayerBuilder, backend::log::LogBackend, limits::ExecutionLimit, tag_utils::SwfMovieData,
+    };
+    use std::{cell::RefCell, rc::Rc};
+
+    fn prototype_handler<'gc>(activation: &mut Activation<'_, 'gc>) -> FunctionObject<'gc> {
+        let method_name = AvmString::new_utf8(activation.gc(), "toString");
+        let prototype = activation.avm2().classes().object.prototype();
+        crate::avm2::Value::from(prototype)
+            .get_public_property(method_name, activation)
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .as_function_object()
+            .unwrap()
+    }
+
+    #[test]
+    fn looking_up_unhandled_display_events_keeps_the_listener_map_empty() {
+        gc_arena::arena::rootless_mutate(|mc| {
+            let list = DispatchList::new();
+            for event in ["added", "addedToStage", "removed", "removedFromStage"] {
+                let name = AvmString::new_utf8(mc, event);
+                assert_eq!(list.iter_event_handlers(name, true).count(), 0);
+                assert_eq!(list.iter_event_handlers(name, false).count(), 0);
+            }
+            assert_eq!(
+                list.event_types().count(),
+                0,
+                "dispatch retained unobserved event names"
+            );
+        });
+    }
+
+    #[test]
+    fn one_event_type_keeps_its_listener_bucket_in_the_dispatch_list() {
+        let player = PlayerBuilder::new()
+            .with_movie(SwfMovieData::empty(10, None))
+            .build();
+        player.lock().unwrap().mutate_with_update_context(|ctx| {
+            let name = AvmString::new_utf8(ctx.gc(), "timer");
+            let complete = AvmString::new_utf8(ctx.gc(), "timerComplete");
+            let mut activation = Activation::from_nothing(ctx);
+            let handler = prototype_handler(&mut activation);
+
+            let mut list = DispatchList::new();
+            list.add_event_listener(name, i32::MIN, handler, false, true);
+            list.add_event_listener(name, i32::MAX, handler, false, false);
+            let bucket = std::ptr::from_ref(list.get_event(name).unwrap()).addr();
+            let start = std::ptr::from_ref(&list).addr();
+            assert!(
+                (start..start + std::mem::size_of_val(&list)).contains(&bucket),
+                "one event type allocated an external listener bucket"
+            );
+            assert_eq!(list.iter_event_handlers(name, false).count(), 1);
+            assert_eq!(list.timer_clocks(), (true, false));
+            list.add_event_listener(name, i32::MAX, handler, true, false);
+            list.add_event_listener(complete, 0, handler, false, false);
+            assert_eq!(list.iter_event_handlers(name, true).count(), 1);
+            assert_eq!(list.timer_clocks(), (true, true));
+            list.remove_event_listener(name, handler, true);
+            list.remove_event_listener(complete, handler, false);
+            assert_eq!(list.timer_clocks(), (true, false));
+            assert!(!list.has_event_listener(complete));
+            list.remove_event_listener(name, handler, false);
+            assert!(!list.has_event_listener(name));
+        });
+    }
+
+    #[test]
+    fn removing_temporary_listeners_releases_a_large_priority_group() {
+        let player = PlayerBuilder::new()
+            .with_movie(SwfMovieData::empty(10, None))
+            .build();
+        player.lock().unwrap().mutate_with_update_context(|ctx| {
+            let name = AvmString::new_utf8(ctx.gc(), "timer");
+            let other = AvmString::new_utf8(ctx.gc(), "timerComplete");
+            let mut activation = Activation::from_nothing(ctx);
+            let permanent = prototype_handler(&mut activation);
+            let method = permanent.executable().as_method();
+            let scope = activation.create_scopechain();
+            let temporary: Vec<_> = (0..128)
+                .map(|_| FunctionObject::from_method(activation.context, method, scope, None, None))
+                .collect();
+            for indexed in [false, true] {
+                let mut list = DispatchList::new();
+                list.add_event_listener(name, -1, permanent, false, true);
+                if indexed {
+                    list.add_event_listener(other, 0, permanent, true, true);
+                }
+                for &function in &temporary {
+                    list.add_event_listener(name, 1, function, false, false);
+                }
+                for &function in &temporary {
+                    list.remove_event_listener(name, function, false);
+                }
+                let remaining = list.get_event(name).unwrap();
+                assert_eq!(remaining.len(), 1);
+                assert!(remaining[0].matches(permanent, false));
+                assert!(
+                    remaining.capacity() <= 4,
+                    "a persistent listener retained {} slots after the burst",
+                    remaining.capacity(),
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn unobserved_native_child_edits_allocate_no_event_objects() {
+        struct Trace(Rc<RefCell<Vec<(String, usize)>>>);
+        impl LogBackend for Trace {
+            fn avm_trace(&self, message: &str) {
+                self.0
+                    .borrow_mut()
+                    .push((message.into(), EventObject::bare_event_count()));
+            }
+            fn avm_warning(&self, _: &str) {}
+        }
+        let movie = SwfMovieData::from_data(
+            include_bytes!(
+                "../../../tests/tests/swfs/avm2/displaylist_event_ancestor_listener/test.swf"
+            ),
+            "file:///display-events.swf".into(),
+            None,
+            None,
+        )
+        .unwrap();
+        let log = Rc::new(RefCell::new(Vec::new()));
+        let player = PlayerBuilder::new()
+            .with_movie(movie)
+            .with_log(Trace(log.clone()))
+            .with_autoplay(true)
+            .build();
+        let mut player = player.lock().unwrap();
+        assert!(player.preload(&mut ExecutionLimit::none()));
+        player.run_frame();
+        let log = log.borrow();
+        let count_at = |message: &str| {
+            log.iter()
+                .find(|(line, _)| line == message)
+                .expect(message)
+                .1
+        };
+        let start = count_at("before unobserved edits");
+        assert_eq!(
+            count_at("after unobserved edits"),
+            start,
+            "unobserved child edits allocated events"
+        );
+        assert_eq!(count_at("capture 1 false true"), start + 1);
+        assert_eq!(count_at("target 2 true"), start + 1);
+        assert_eq!(count_at("next 1 true false"), start + 2);
+    }
 }

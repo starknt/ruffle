@@ -10,7 +10,7 @@ use crate::{
 use lru::LruCache;
 use parking_lot::Mutex;
 use ruffle_render::{filters::Filter, quality::StageQuality};
-use std::sync::Arc;
+use std::{hash::BuildHasher, sync::Arc};
 
 const TILE: u32 = 32;
 const PAGE_SIDE: u32 = 512;
@@ -24,16 +24,17 @@ const QUIET_FRAMES: u32 = 120;
 // An index collision only replaces a slot. Full command and filter equality
 // below decides whether it is safe to copy the pixels.
 #[derive(Clone, Copy, Hash, Eq, PartialEq)]
-struct Placement {
+struct TileKey {
     resource: ResourceVersion,
     linear: [u32; 4],
     translation: [i32; 2],
     size: [u32; 2],
+    filter_hash: u64,
 }
 
 #[derive(PartialEq)]
 pub(super) struct Input {
-    placement: Placement,
+    key: TileKey,
     command: SnapshotCommand,
     filters: Vec<FilterKey>,
     clear: swf::Color,
@@ -70,19 +71,21 @@ impl Input {
         if transform.perspective_projection.is_some() || transform.tz != 0.0 {
             return None;
         }
+        let filters = filters
+            .iter()
+            .map(FilterKey::capture)
+            .collect::<Option<Vec<_>>>()?;
         let m = transform.matrix;
         Some(Self {
-            placement: Placement {
+            key: TileKey {
                 resource,
                 linear: [m.a, m.b, m.c, m.d].map(f32::to_bits),
                 translation: [m.tx.get(), m.ty.get()],
                 size: [width, height],
+                filter_hash: fnv::FnvBuildHasher::default().hash_one(&filters),
             },
             command: command.clone(),
-            filters: filters
-                .iter()
-                .map(FilterKey::capture)
-                .collect::<Option<_>>()?,
+            filters,
             clear,
             quality,
             samples,
@@ -106,7 +109,7 @@ impl Page {
         let texture_bytes = u64::from(PAGE_SIDE) * u64::from(PAGE_SIDE) * 4;
         let metadata = SLOTS_PER_PAGE
             * (size_of::<Input>()
-                + size_of::<Placement>()
+                + size_of::<TileKey>()
                 + MAX_FILTERS * size_of::<FilterKey>()
                 + 128);
         let Some(ticket) =
@@ -137,7 +140,7 @@ impl Page {
 
 struct Atlas {
     pages: Vec<Page>,
-    slots: LruCache<Placement, (Input, usize, u64)>,
+    slots: LruCache<TileKey, (Input, usize, u64)>,
     last_use: u64,
 }
 
@@ -154,6 +157,7 @@ pub(super) struct FilteredTiles {
     atlas: Arc<Mutex<Option<Atlas>>>,
     scheduler: ResourceScheduler,
     draws: usize,
+    hits: usize,
     attempted_page: bool,
     quiet: u32,
 }
@@ -166,12 +170,14 @@ impl FilteredTiles {
             atlas,
             scheduler: scheduler.clone(),
             draws: 0,
+            hits: 0,
             attempted_page: false,
             quiet: 0,
         }
     }
 
-    pub fn begin_frame(&mut self) {
+    /// Return whether the preceding frame actually reused a batch of filtered draws.
+    pub fn begin_frame(&mut self) -> bool {
         if self.draws >= BUSY_DRAWS {
             self.quiet = 0;
         } else {
@@ -182,6 +188,7 @@ impl FilteredTiles {
         }
         self.draws = 0;
         self.attempted_page = false;
+        std::mem::take(&mut self.hits) >= BUSY_DRAWS
     }
 
     pub fn replay(
@@ -193,17 +200,18 @@ impl FilteredTiles {
         self.draws += 1;
         let mut state = self.atlas.lock();
         let atlas = state.as_mut()?;
-        let (stored, slot, id) = atlas.slots.get(&input.placement)?;
+        let (stored, slot, id) = atlas.slots.get(&input.key)?;
         if stored != input {
             return None;
         }
+        self.hits += 1;
         copy(
             encoder,
             &atlas.pages[*slot / SLOTS_PER_PAGE].texture,
             origin(*slot),
             destination,
             wgpu::Origin3d::ZERO,
-            input.placement.size,
+            input.key.size,
         );
         atlas.last_use = self.scheduler.tick();
         Some(*id)
@@ -222,7 +230,7 @@ impl FilteredTiles {
             && state.as_ref().is_none_or(|atlas| {
                 atlas.pages.len() < MAX_PAGES
                     && atlas.slots.len() == atlas.pages.len() * SLOTS_PER_PAGE
-                    && !atlas.slots.contains(&input.placement)
+                    && !atlas.slots.contains(&input.key)
             })
         {
             self.attempted_page = true;
@@ -244,7 +252,7 @@ impl FilteredTiles {
         let Some(atlas) = state.as_mut() else {
             return Ok(None);
         };
-        let slot = if let Some((_, slot, _)) = atlas.slots.pop(&input.placement) {
+        let slot = if let Some((_, slot, _)) = atlas.slots.pop(&input.key) {
             slot
         } else if atlas.slots.len() == atlas.pages.len() * SLOTS_PER_PAGE {
             atlas.slots.pop_lru().unwrap().1.1
@@ -257,14 +265,14 @@ impl FilteredTiles {
             wgpu::Origin3d::ZERO,
             &atlas.pages[slot / SLOTS_PER_PAGE].texture,
             origin(slot),
-            input.placement.size,
+            input.key.size,
         );
         let id = self
             .scheduler
             .tick()
             .checked_add(1)
             .expect("tile identity exhausted");
-        atlas.slots.put(input.placement, (input, slot, id));
+        atlas.slots.put(input.key, (input, slot, id));
         atlas.last_use = self.scheduler.tick();
         Ok(Some(id))
     }
@@ -277,6 +285,7 @@ fn origin(slot: usize) -> wgpu::Origin3d {
         z: 0,
     }
 }
+
 fn copy(
     encoder: &mut CommandEncoder,
     source: &Texture,
@@ -300,4 +309,21 @@ fn copy(
             depth_or_array_layers: 1,
         },
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn equal_filter_chains_with_signed_zero_have_the_same_tile_hash() {
+        let matrix = swf::ColorMatrixFilter::default();
+        let mut signed = matrix.clone();
+        signed.matrix[1] = -0.0;
+        let a = [FilterKey::Matrix(matrix)];
+        let b = [FilterKey::Matrix(signed)];
+        assert_eq!(a, b);
+        let hash = fnv::FnvBuildHasher::default();
+        assert_eq!(hash.hash_one(&a), hash.hash_one(&b));
+    }
 }

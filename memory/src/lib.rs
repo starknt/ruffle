@@ -46,6 +46,22 @@ pub struct ScopeSnapshot {
     pub reserved_bytes: u64,
 }
 
+/// Process counters from a single OS observation. Some platforms only report RSS.
+#[derive(Clone, Copy, Debug)]
+pub struct ProcessMemory {
+    pub rss_bytes: u64,
+    pub swap_bytes: Option<u64>,
+}
+
+impl ProcessMemory {
+    pub fn from_rss(rss_bytes: u64) -> Self {
+        Self {
+            rss_bytes,
+            swap_bytes: None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MemorySnapshot {
@@ -54,6 +70,8 @@ pub struct MemorySnapshot {
     pub reserved_bytes: u64,
     pub peak_bytes: u64,
     pub rss_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub swap_bytes: Option<u64>,
     pub pressure: PressureReading,
     pub devices: Vec<DeviceSnapshot>,
     pub shared: ScopeSnapshot,
@@ -63,14 +81,14 @@ pub struct MemorySnapshot {
 #[derive(Debug, Default)]
 struct Ledger {
     next_player: u64,
-    collected_epoch: u64,
+    claimed_gc_epoch: u64,
     players: BTreeMap<u64, ScopeSnapshot>,
     shared: ScopeSnapshot,
     active: u64,
     reserved: u64,
     mapped: u64,
     peak: u64,
-    rss: Option<(Instant, u64)>,
+    process_memory: Option<(Instant, ProcessMemory)>,
     hint: Option<(Instant, PressureLevel)>,
     pressure: PressureState,
 }
@@ -84,16 +102,22 @@ impl Ledger {
         }
     }
 
-    fn rss(&self, now: Instant) -> Option<u64> {
-        self.rss
+    fn process_memory(&self, now: Instant) -> Option<ProcessMemory> {
+        self.process_memory
             .filter(|(at, _)| now.duration_since(*at) <= Duration::from_secs(2))
             .map(|(_, bytes)| bytes)
     }
 
     fn usage(&self, now: Instant) -> u64 {
-        // RSS includes resident mapped pages. Outstanding reservations haven't been allocated yet.
+        // Resident and swapped pages can both belong to tracked allocations.
+        // Only outstanding reservations are additional to either measurement.
+        let footprint = self.process_memory(now).map_or(0, |sample| {
+            sample
+                .rss_bytes
+                .saturating_add(sample.swap_bytes.unwrap_or(0))
+        });
         (self.active - self.mapped)
-            .max(self.rss(now).unwrap_or(0))
+            .max(footprint)
             .saturating_add(self.reserved)
     }
 
@@ -189,7 +213,11 @@ impl MemoryManager {
     }
 
     pub fn sample_rss(&self, bytes: Option<u64>) {
-        self.ledger().rss = bytes.map(|value| (Instant::now(), value));
+        self.sample_process_memory(bytes.map(ProcessMemory::from_rss));
+    }
+
+    pub fn sample_process_memory(&self, sample: Option<ProcessMemory>) {
+        self.ledger().process_memory = sample.map(|value| (Instant::now(), value));
     }
 
     pub fn notify_pressure(&self, level: PressureLevel) {
@@ -246,6 +274,7 @@ impl MemoryManager {
             .collect();
         let mut ledger = self.ledger();
         let now = Instant::now();
+        let process = ledger.process_memory(now);
         MemorySnapshot {
             devices,
             budget_bytes: self.0.budget,
@@ -253,7 +282,8 @@ impl MemoryManager {
             active_bytes: ledger.active,
             reserved_bytes: ledger.reserved,
             peak_bytes: ledger.peak,
-            rss_bytes: ledger.rss(now),
+            rss_bytes: process.map(|m| m.rss_bytes),
+            swap_bytes: process.and_then(|m| m.swap_bytes),
             shared: ledger.shared.clone(),
             players: ledger.players.values().cloned().collect(),
         }
@@ -275,6 +305,31 @@ impl Drop for Scope {
 
 #[derive(Clone, Debug)]
 pub struct MemoryScope(Arc<Scope>);
+
+/// Holds a process-wide pressure request while an arena collects across frames.
+/// Dropping an unfinished collection lets another arena service the same episode.
+pub struct PressureCollection {
+    manager: MemoryManager,
+    epoch: u64,
+    completed: bool,
+}
+
+impl PressureCollection {
+    pub fn complete(mut self) {
+        self.completed = true;
+    }
+}
+
+impl Drop for PressureCollection {
+    fn drop(&mut self) {
+        if !self.completed {
+            let mut ledger = self.manager.ledger();
+            if ledger.claimed_gc_epoch == self.epoch {
+                ledger.claimed_gc_epoch = self.epoch - 1;
+            }
+        }
+    }
+}
 
 thread_local! {
     static CURRENT: RefCell<Option<MemoryScope>> = const { RefCell::new(None) };
@@ -308,12 +363,27 @@ impl MemoryScope {
 
     /// Sample only this arena's collectable external backings on the GC path.
     pub fn gc_pressure(&self) -> (u64, PressureReading, bool) {
+        self.claim_gc_pressure(false)
+    }
+
+    /// An observed critical episode stays eligible until an arena can service it.
+    pub fn incremental_gc_pressure(&self) -> (u64, PressureReading, Option<PressureCollection>) {
+        let (external, pressure, claimed) = self.claim_gc_pressure(true);
+        let request = claimed.then(|| PressureCollection {
+            manager: self.manager().clone(),
+            epoch: pressure.critical_epoch,
+            completed: false,
+        });
+        (external, pressure, request)
+    }
+
+    fn claim_gc_pressure(&self, incremental: bool) -> (u64, PressureReading, bool) {
         let mut ledger = self.manager().ledger();
         let pressure = ledger.pressure(self.manager().0.budget, Instant::now());
-        let emergency = pressure.level == PressureLevel::Critical
-            && ledger.collected_epoch != pressure.critical_epoch;
+        let emergency = (incremental || pressure.level == PressureLevel::Critical)
+            && ledger.claimed_gc_epoch < pressure.critical_epoch;
         if emergency {
-            ledger.collected_epoch = pressure.critical_epoch;
+            ledger.claimed_gc_epoch = pressure.critical_epoch;
         }
         let active = &ledger.scope(self.id()).active;
         let external = [

@@ -314,6 +314,7 @@ impl CopiedReadback {
             &dimensions,
         )?;
         frame.submit_direct(descriptors)?;
+        ruffle_render::profile::work(|w| w.submit_readback += 1);
         Ok(Self { buffer, dimensions })
     }
 }

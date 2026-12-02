@@ -25,6 +25,8 @@ slotmap = { workspace = true }
 indexmap = { workspace = true }
 tracing = { workspace = true }
 ruffle_common = { path = "common" }
+ruffle_scheduler = { path = "../scheduler" }
+async-executor = "1.14"
 ruffle_macros = { path = "macros" }
 naga-agal = { path = "../render/naga-agal" }
 ruffle_render = { path = "../render", features = ["tessellator"] }

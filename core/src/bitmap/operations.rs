@@ -649,51 +649,41 @@ pub fn scroll<'gc>(
     x: i32,
     y: i32,
 ) -> Result<(), RenderFailure> {
-    let width = target.width() as i32;
-    let height = target.height() as i32;
-
-    if (x == 0 && y == 0) || x.abs() >= width || y.abs() >= height {
-        return Ok(()); // no-op
+    let width = target.width();
+    let height = target.height();
+    if (x == 0 && y == 0) || x.unsigned_abs() >= width || y.unsigned_abs() >= height {
+        return Ok(());
     }
+    let cols = width - x.unsigned_abs();
+    let rows = height - y.unsigned_abs();
+    let source =
+        PixelRegion::for_region(x.min(0).unsigned_abs(), y.min(0).unsigned_abs(), cols, rows);
+    let dest = PixelRegion::for_region(x.max(0) as u32, y.max(0) as u32, cols, rows);
 
-    // since this is an "in-place copy", we have to iterate from bottom to top
-    // when scrolling downwards - so if y is positive
-    let reverse_y = y > 0;
-    // and if only scrolling horizontally, we have to iterate from right to left
-    // when scrolling right - so if x is positive
-    let reverse_x = y == 0 && x > 0;
-
-    // iteration ranges to use as source for the copy, from is inclusive, to is exclusive
-    let y_from = if reverse_y { height - y - 1 } else { -y };
-    let y_to = if reverse_y { -1 } else { height };
-    let dy = if reverse_y { -1 } else { 1 };
-
-    let x_from = if reverse_x {
-        // we know x > 0
-        width - x - 1
-    } else {
-        // x can be any sign
-        (-x).max(0)
-    };
-    let x_to = if reverse_x { -1 } else { width.min(width - x) };
-    let dx = if reverse_x { -1 } else { 1 };
-
-    let target = target.sync(renderer)?;
-    let mut write = target.borrow_mut(mc);
-
-    let mut src_y = y_from;
-    while src_y != y_to {
-        let mut src_x = x_from;
-        while src_x != x_to {
-            let color = write.get_pixel32_raw(src_x as u32, src_y as u32);
-            write.set_pixel32_raw((src_x + x) as u32, (src_y + y) as u32, color);
-            src_x += dx;
+    if renderer.supports_bitmap_region_readback() && !target.can_read(source) {
+        let handle = target.bitmap_handle(mc, renderer)?;
+        if let Some(sync) = renderer
+            .copy_bitmap_region(handle.clone(), source, handle, dest)
+            .map_err(|error| renderer.health().record(error.into_render_failure()))?
+        {
+            target.mark_gpu_dirty(mc, sync, dest);
+            ruffle_render::profile::bitmap_gpu_copy(true);
+            return Ok(());
         }
-        src_y += dy;
+        ruffle_render::profile::bitmap_gpu_copy(false);
     }
 
-    let region = PixelRegion::for_whole_size(write.width(), write.height());
-    write.set_cpu_dirty(mc, region);
+    let data = target.write_area(source, true, renderer)?;
+    let mut write = data.borrow_mut(mc);
+    let pixels = write.raw_pixels_mut();
+    // Scroll has memmove semantics in every direction, including down and left.
+    for i in 0..rows {
+        let row = if y > 0 { rows - 1 - i } else { i };
+        let src = (source.y_min + row) as usize * width as usize + source.x_min as usize;
+        let dst = (dest.y_min + row) as usize * width as usize + dest.x_min as usize;
+        pixels.copy_within(src..src + cols as usize, dst);
+    }
+    write.set_cpu_dirty(mc, dest);
 
     Ok(())
 }

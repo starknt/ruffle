@@ -22,6 +22,7 @@ use super::OsFeatures;
 /// `None` if no ancestor has a delegate.
 #[cfg(target_os = "macos")]
 fn hosting_window(
+    _main: objc2::MainThreadMarker,
     start: Retained<objc2_quartz_core::CALayer>,
 ) -> Option<Retained<objc2::runtime::NSObject>> {
     let mut current = Some(start);
@@ -73,7 +74,7 @@ impl super::Surface {
             // Bail before any message send if we are not on the main thread.
             // `MainThreadMarker::new()` is `None` off the main thread and does no
             // Objective-C work, so it is a cheap, safe gate.
-            if objc2::MainThreadMarker::new().is_none() {
+            let Some(main) = objc2::MainThreadMarker::new() else {
                 // Of the paths that yield `None`, this is the only one a caller
                 // can fix (the others — off-screen window, non-macOS — are
                 // environmental), so leave a breadcrumb instead of failing
@@ -89,7 +90,7 @@ impl super::Surface {
                     );
                 });
                 return None;
-            }
+            };
 
             // Take an owned reference to the layer and drop the lock before
             // accessing the window and screen, so a main-thread AppKit callback
@@ -102,7 +103,7 @@ impl super::Surface {
             // Resolve the hosting `NSScreen` from the hosting window. `NSWindow.screen`
             // is nil when the window is off-screen, so this can legitimately yield `None`.
             let screen: Retained<NSObject> = autoreleasepool(|_| {
-                hosting_window(Retained::into_super(render_layer))
+                hosting_window(main, Retained::into_super(render_layer))
                     .and_then(|window| unsafe { objc2::msg_send![&*window, screen] })
             })?;
 
@@ -361,7 +362,10 @@ impl crate::Surface for super::Surface {
 
             // The CAMetalLayer is typically a sublayer; find the hosting window
             // and skip acquisition while it is occluded.
-            if let Some(window) = hosting_window(Retained::into_super(render_layer.clone())) {
+            // Threaded hosts mirror window visibility on their UI thread.
+            if let Some(window) = objc2::MainThreadMarker::new()
+                .and_then(|main| hosting_window(main, Retained::into_super(render_layer.clone())))
+            {
                 const NS_WINDOW_OCCLUSION_STATE_VISIBLE: usize = 1 << 1;
                 let occlusion_state: usize = unsafe { objc2::msg_send![&*window, occlusionState] };
                 if occlusion_state & NS_WINDOW_OCCLUSION_STATE_VISIBLE == 0 {

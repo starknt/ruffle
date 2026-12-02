@@ -1,5 +1,6 @@
 use crate::context::UpdateContext;
-use std::time::Duration;
+use crate::scheduler::{FrameBudget, Work};
+use std::time::{Duration, Instant};
 
 /// Indication of how long execution is allowed to take.
 ///
@@ -31,6 +32,9 @@ pub struct ExecutionLimit {
 
     /// The amount of time allowed to be taken regardless of the opcount.
     time_limit: Duration,
+    deadline: Option<Instant>,
+    deferred: bool,
+    parsed_tag: bool,
 }
 
 impl ExecutionLimit {
@@ -40,6 +44,9 @@ impl ExecutionLimit {
             current_oplimit: None,
             max_ops_per_check: None,
             time_limit: Duration::MAX,
+            deadline: None,
+            deferred: false,
+            parsed_tag: false,
         }
     }
 
@@ -50,6 +57,9 @@ impl ExecutionLimit {
             current_oplimit: Some(ops),
             max_ops_per_check: Some(ops),
             time_limit,
+            deadline: None,
+            deferred: false,
+            parsed_tag: false,
         }
     }
 
@@ -59,7 +69,55 @@ impl ExecutionLimit {
             current_oplimit: Some(0),
             max_ops_per_check: Some(0),
             time_limit: Duration::from_secs(0),
+            deadline: None,
+            deferred: false,
+            parsed_tag: false,
         }
+    }
+
+    /// A shared absolute deadline checked after every complete SWF tag.
+    pub fn until(deadline: Instant) -> Self {
+        Self {
+            deadline: Some(deadline),
+            ..Self::none()
+        }
+    }
+
+    pub fn deferred() -> Self {
+        Self {
+            deferred: true,
+            ..Self::none()
+        }
+    }
+
+    pub(crate) fn start_tag(&mut self) {
+        self.parsed_tag = true;
+    }
+
+    /// Timeline and loader completions spend the same display period's preload allowance.
+    pub(crate) fn for_preload<T>(
+        clock: Option<&FrameBudget>,
+        mut fallback: Self,
+        preload: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        let Some(clock) = clock else {
+            return preload(&mut fallback);
+        };
+        let grant = clock.grant(Work::Preload, Instant::now(), clock.period() / 8);
+        let mut limit = grant
+            .as_ref()
+            .map_or_else(Self::deferred, |g| Self::until(g.deadline()));
+        let result = preload(&mut limit);
+        if limit.parsed_tag
+            && let Some(grant) = grant
+        {
+            grant.finish(Instant::now());
+        }
+        result
+    }
+
+    pub(crate) fn is_deferred(&self) -> bool {
+        self.deferred || (self.parsed_tag && self.deadline.is_some_and(|end| Instant::now() >= end))
     }
 
     /// Check if the execution of a certain number of operations has exceeded
@@ -72,6 +130,10 @@ impl ExecutionLimit {
     /// and if the operation limit was exhausted, it will be returned to the
     /// starting maximum.
     pub fn did_ops_breach_limit(&mut self, context: &mut UpdateContext<'_>, ops: usize) -> bool {
+        if let Some(deadline) = self.deadline {
+            self.deferred = Instant::now() >= deadline;
+            return self.deferred;
+        }
         if let Some(oplimit) = &mut self.current_oplimit {
             *oplimit = oplimit.saturating_sub(ops);
 

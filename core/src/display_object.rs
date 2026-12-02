@@ -320,6 +320,53 @@ mod bitmap_cache_tests {
     use crate::bitmap::symbol_pixels::tests::renderer;
 
     #[test]
+    fn uncached_display_objects_reserve_only_a_pointer_for_bitmap_cache() {
+        let base = DisplayObjectBase::default();
+        let bytes = std::mem::size_of_val(&base.cell.borrow().cache);
+        assert!(
+            bytes <= size_of::<usize>(),
+            "every display object reserves {bytes} bytes for its optional bitmap cache"
+        );
+    }
+
+    #[test]
+    fn bitmap_cache_follows_the_display_setting_before_and_after_rendering() {
+        let player = crate::player::PlayerBuilder::new()
+            .with_viewport_dimensions(64, 64, 1.0)
+            .build();
+        let mut player = player.lock().unwrap();
+        player.mutate_with_update_context(|context| {
+            let child = Graphic::empty(context);
+            child.set_bitmap_cached_preference(true);
+            assert!(child.is_bitmap_cached());
+            assert!(
+                child.base().cell.borrow().cache.is_none(),
+                "setting cacheAsBitmap allocated raster state before the first draw"
+            );
+            context.stage.replace_at_depth(context, child.into(), 1);
+        });
+        player.render().unwrap();
+        player.mutate_with_update_context(|context| {
+            let Some(DisplayObject::Graphic(child)) = context.stage.child_by_depth(1) else {
+                panic!("expected the cached shape on stage");
+            };
+            assert!(child.base().cell.borrow().cache.is_some());
+            let copy = child.instantiate(context.gc());
+            assert!(copy.is_bitmap_cached());
+            assert!(copy.base().cell.borrow().cache.is_none());
+
+            child.set_filters(Box::new([Filter::ColorMatrixFilter(Default::default())]));
+            child.set_bitmap_cached_preference(false);
+            child.base().reset_for_movie_load();
+            assert!(child.is_bitmap_cached());
+            assert!(child.base().cell.borrow().cache.is_some());
+            child.set_filters(Box::default());
+            assert!(!child.is_bitmap_cached());
+            assert!(child.base().cell.borrow().cache.is_none());
+        });
+    }
+
+    #[test]
     fn bitmap_cache_large_required_surface_is_admitted_by_renderer_not_silently_skipped() {
         let mut renderer = renderer(false);
         let mut cache = BitmapCache::default();
@@ -473,16 +520,20 @@ mod bitmap_cache_tests {
                 parent.base().clear_invalidate_flag();
                 child.base().clear_invalidate_flag();
                 let mut renderer = renderer(false);
-                parent.base().bitmap_cache_mut().as_mut().unwrap().update(
-                    &mut renderer,
-                    Matrix::IDENTITY,
-                    8,
-                    8,
-                    8,
-                    8,
-                    Point::new(0, 0),
-                    10,
-                );
+                parent
+                    .base()
+                    .bitmap_cache_mut()
+                    .get_or_insert_default()
+                    .update(
+                        &mut renderer,
+                        Matrix::IDENTITY,
+                        8,
+                        8,
+                        8,
+                        8,
+                        Point::new(0, 0),
+                        10,
+                    );
                 child.set_blend_shader(Some(shader("replacement")));
                 assert!(
                     parent
@@ -654,15 +705,23 @@ pub struct DisplayObjectBase<'gc> {
     scaling_grid: Cell<Rectangle<Twips>>,
 }
 
-#[derive(Clone)]
 struct DisplayObjectBaseMut {
     filters: Box<[Filter]>,
 
     blend_shader: Option<PixelBenderShaderHandle>,
 
-    /// If this Display Object should cacheAsBitmap - and if so, the cache itself.
-    /// None means not cached, Some means cached.
-    cache: Option<BitmapCache>,
+    /// Allocated on the first cached draw. A clone starts with its own empty raster.
+    cache: Option<Box<BitmapCache>>,
+}
+
+impl Clone for DisplayObjectBaseMut {
+    fn clone(&self) -> Self {
+        Self {
+            filters: self.filters.clone(),
+            blend_shader: self.blend_shader.clone(),
+            cache: None,
+        }
+    }
 }
 
 impl Default for DisplayObjectBase<'_> {
@@ -765,6 +824,8 @@ impl<'gc> DisplayObjectBase<'gc> {
         // Movie replacement resets its contents, not those foreign references.
         let retained = retained | DisplayObjectFlags::BUTTON_STATE_ROOT;
         let retained = retained | DisplayObjectFlags::ORPHAN_WORKLIST_OBSERVED;
+        // Movie replacement keeps the existing filter and raster state.
+        let retained = retained | DisplayObjectFlags::BITMAP_CACHE_ENABLED;
         let flags_to_keep = self.flags.get() & retained;
         self.flags.set(flags_to_keep | DisplayObjectFlags::VISIBLE);
     }
@@ -1091,6 +1152,9 @@ impl<'gc> DisplayObjectBase<'gc> {
     }
 
     fn set_clip_depth(&self, depth: Depth) {
+        if self.clip_depth.get() <= 0 && depth > 0 {
+            container::child_gained_clip_depth();
+        }
         if self.clip_depth.get() != depth {
             if let Some(parent) = self.parent() {
                 parent.base().snapshots.invalidate_child_layout();
@@ -1346,7 +1410,7 @@ impl<'gc> DisplayObjectBase<'gc> {
         self.recheck_cache_as_bitmap();
     }
 
-    fn bitmap_cache_mut(&self) -> RefMut<'_, Option<BitmapCache>> {
+    fn bitmap_cache_mut(&self) -> RefMut<'_, Option<Box<BitmapCache>>> {
         RefMut::map(self.cell.borrow_mut(), |c| &mut c.cache)
     }
 
@@ -1373,9 +1437,8 @@ impl<'gc> DisplayObjectBase<'gc> {
     fn recheck_cache_as_bitmap(&self) {
         let mut write = self.cell.borrow_mut();
         let should_cache = self.is_bitmap_cached_preference() || !write.filters.is_empty();
-        if should_cache {
-            write.cache.get_or_insert_default();
-        } else {
+        self.set_flag(DisplayObjectFlags::BITMAP_CACHE_ENABLED, should_cache);
+        if !should_cache {
             write.cache = None;
         }
     }
@@ -1722,7 +1785,8 @@ fn render_base_inner<'gc>(
         // Draw-local filters must not read or replace a raster retained by the stage.
         let mut local_cache;
         let cache = if context.use_bitmap_cache {
-            cache.as_mut()
+            base.contains_flag(DisplayObjectFlags::BITMAP_CACHE_ENABLED)
+                .then(|| cache.get_or_insert_default().as_mut())
         } else {
             local_cache = BitmapCache::default();
             Some(&mut local_cache)
@@ -3076,7 +3140,8 @@ pub trait TDisplayObject<'gc>:
     /// Whether this display object is using a bitmap cache, whether by preference or necessity.
     #[no_dynamic]
     fn is_bitmap_cached(self) -> bool {
-        self.base().cell.borrow().cache.is_some()
+        self.base()
+            .contains_flag(DisplayObjectFlags::BITMAP_CACHE_ENABLED)
     }
 
     /// Explicitly sets the preference of this display object to be cached into a bitmap rendering.
@@ -4037,6 +4102,8 @@ bitflags! {
         const SUBTREE_HAS_BUTTON = 1 << 21;
         const ORPHAN_WORKLIST_OBSERVED = 1 << 23;
         const BUTTON_STATE_ROOT = 1 << 22;
+        /// Effective cacheAsBitmap, including filters, before the first cached draw.
+        const BITMAP_CACHE_ENABLED = 1 << 24;
     }
 }
 

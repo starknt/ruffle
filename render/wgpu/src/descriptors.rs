@@ -6,7 +6,7 @@ use crate::{BitmapSamplers, Pipelines, PosColorVertex, PosUvVertex, PosVertex};
 use fnv::FnvHashMap;
 use std::fmt::Debug;
 use std::ops::Range;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use wgpu::Backend;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -28,6 +28,7 @@ pub struct Descriptors {
     pub limits: wgpu::Limits,
     pub capabilities: crate::capabilities::NativeCapabilities,
     pub(crate) compute_filters: bool,
+    pub(crate) bitmap_residency_policy: crate::bitmap_residency::ResidencyPolicy,
     pub(crate) filter_cache_writeback: FilterCacheWriteback,
     pub backend: Backend,
     pub queue: crate::gpu_resources::Queue,
@@ -42,9 +43,15 @@ pub struct Descriptors {
     pub filters: Filters,
     pub(crate) bitmap_draw: crate::capabilities::BitmapDraw,
     pub(crate) bitmap_indirect: crate::surface::indirect::Pipeline,
+    pub(crate) bitmap_grid_enabled: bool,
+    pub(crate) bitmap_grid_pipeline: OnceLock<(
+        crate::gpu_resources::ComputePipeline,
+        crate::gpu_resources::BindGroupLayout,
+    )>,
     pub(crate) bitmap_batches: crate::bitmap_batch::BitmapBatchCache,
-    pub(crate) direct_bitmap_blends: bool,
-    pub(crate) blend_inputs: Option<Arc<crate::blend_inputs::BlendInputs>>,
+    pub(crate) direct_bitmap_blends: Option<bool>,
+    pub(crate) blend_rasters: Option<bool>,
+    pub(crate) blend_inputs: OnceLock<Arc<crate::blend_inputs::BlendInputs>>,
     pub materials: crate::material_cache::MaterialCache,
 }
 
@@ -55,6 +62,29 @@ impl Debug for Descriptors {
 }
 
 impl Descriptors {
+    pub fn bitmap_residency_name(&self) -> &'static str {
+        self.bitmap_residency_policy.name()
+    }
+
+    /// Policy selected at device setup. Individual filters may require the draw fallback.
+    pub fn filter_cache_writeback_name(&self) -> &'static str {
+        match self.filter_cache_writeback {
+            FilterCacheWriteback::Draw => "draw",
+            FilterCacheWriteback::Transfer => "transfer",
+            FilterCacheWriteback::FilterOutput => "direct",
+        }
+    }
+
+    pub(crate) fn blend_cache(
+        &self,
+        repeated_tiles: bool,
+    ) -> Option<&crate::blend_inputs::BlendInputs> {
+        self.blend_rasters.unwrap_or(repeated_tiles).then(|| {
+            self.blend_inputs
+                .get_or_init(|| crate::blend_inputs::BlendInputs::new(self.runtime.scheduler()))
+                .as_ref()
+        })
+    }
     pub fn new(
         instance: wgpu::Instance,
         adapter: wgpu::Adapter,
@@ -124,13 +154,13 @@ impl Descriptors {
             pbj_programs: Default::default(),
             _progress: runtime.progress_owner(&device)?,
             bitmap_draw: crate::capabilities::BitmapDraw::granted(&adapter, &device),
+            bitmap_grid_enabled: crate::capabilities::bitmap_grid_requested(&adapter, &limits),
+            bitmap_grid_pipeline: Default::default(),
             bitmap_indirect: Default::default(),
             bitmap_batches,
-            direct_bitmap_blends: std::env::var_os("RUFFLE_DIRECT_BITMAP_BLENDS").as_deref()
-                == Some(std::ffi::OsStr::new("1")),
-            blend_inputs: (std::env::var_os("RUFFLE_BLEND_RASTERS").as_deref()
-                == Some("1".as_ref()))
-            .then(|| crate::blend_inputs::BlendInputs::new(runtime.scheduler())),
+            direct_bitmap_blends: std::env::var_os("RUFFLE_DIRECT_BITMAP_BLENDS").map(|v| v == "1"),
+            blend_rasters: std::env::var_os("RUFFLE_BLEND_RASTERS").map(|v| v == "1"),
+            blend_inputs: OnceLock::new(),
             materials,
             runtime,
             wgpu_instance: instance,
@@ -142,6 +172,7 @@ impl Descriptors {
             capabilities,
             compute_filters: capabilities.compute_rgba8
                 && crate::capabilities::compute_filters_requested(),
+            bitmap_residency_policy: crate::bitmap_residency::ResidencyPolicy::requested(),
             filter_cache_writeback: match std::env::var("RUFFLE_FILTER_CACHE_TRANSFER").as_deref() {
                 Ok("1") => FilterCacheWriteback::Transfer,
                 Ok("direct") => FilterCacheWriteback::FilterOutput,

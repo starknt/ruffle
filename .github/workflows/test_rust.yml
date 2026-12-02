@@ -88,7 +88,7 @@ jobs:
       - name: Cache Cargo output
         uses: Swatinem/rust-cache@v2
         with:
-          shared-key: "desktop"
+          shared-key: "native"
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Install cargo nextest
@@ -228,7 +228,6 @@ jobs:
         working-directory: tests
         env:
           LLVM_COV_EXCLUDE: >
-            --exclude ruffle_desktop
             --exclude exporter
             --exclude ruffle_scanner
             --exclude ruffle_frontend_utils

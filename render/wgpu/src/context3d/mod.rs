@@ -324,6 +324,7 @@ impl WgpuContext3D {
             None
         };
 
+        ruffle_render::profile::work(|w| w.stage3d_passes += 1);
         command_encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("Context3D render pass"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -630,6 +631,7 @@ impl Context3D for WgpuContext3D {
                     let mut encoder = self.take_render_encoder()?;
                     drop(self.begin_target_pass(&mut encoder, Some(clear)));
                     self.submit_render_pass(encoder, writes_color)?;
+                    ruffle_render::profile::work(|w| w.stage3d_clear_submits += 1);
                 }
                 self.seen_clear_command = true;
             }
@@ -916,6 +918,7 @@ impl Context3D for WgpuContext3D {
                 first_index,
                 num_triangles,
             } => {
+                ruffle_render::profile::work(|w| w.stage3d_draw_requests += 1);
                 let index_buffer: &IndexBufferWrapper =
                     <dyn Any>::downcast_ref(index_buffer).unwrap();
 
@@ -959,10 +962,14 @@ impl Context3D for WgpuContext3D {
 
                 if can_draw {
                     render_pass.draw_indexed(indices, 0, 0..1);
+                    ruffle_render::profile::work(|w| w.stage3d_indexed_draws += 1);
+                } else {
+                    ruffle_render::profile::work(|w| w.stage3d_skipped_draws += 1);
                 }
 
                 drop(render_pass);
                 self.submit_render_pass(encoder, can_draw)?;
+                ruffle_render::profile::work(|w| w.stage3d_draw_submits += 1);
             }
 
             Context3DCommand::SetVertexBufferAt {

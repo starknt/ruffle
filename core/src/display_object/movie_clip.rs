@@ -604,6 +604,10 @@ impl<'gc> MovieClip<'gc> {
             return true;
         }
 
+        if chunk_limit.is_deferred() {
+            return false;
+        }
+
         self.invalidate_construction();
         let reader = &mut swf.read_from(progress.next_preload_chunk.get());
 
@@ -629,7 +633,9 @@ impl<'gc> MovieClip<'gc> {
             }
         }
 
+        let continue_parent = sub_preload_done && !chunk_limit.is_deferred();
         let tag_callback = |reader: &mut SwfStream<'_>, tag_code| {
+            chunk_limit.start_tag();
             let tag_len = reader.get_ref().len();
             match tag_code {
                 TagCode::CsmTextSettings => shared.csm_text_settings(context, reader),
@@ -709,7 +715,7 @@ impl<'gc> MovieClip<'gc> {
             Ok(ControlFlow::Continue)
         };
 
-        let result = if sub_preload_done {
+        let result = if continue_parent {
             tag_utils::decode_tags(reader, tag_callback)
         } else {
             Ok(true)
@@ -755,6 +761,10 @@ impl<'gc> MovieClip<'gc> {
         {
             read.abort();
         }
+    }
+
+    pub(crate) fn current_importer(self, uc: &UpdateContext<'gc>) -> Option<Self> {
+        self.0.shared.get().importer_movie?.current(uc)
     }
 
     pub fn finish_importing(self) {
@@ -2440,6 +2450,15 @@ impl<'gc> MovieClip<'gc> {
         point: Point<Twips>,
         options: HitTestOptions,
     ) -> SmallVec<[Range<usize>; 1]> {
+        let children = self.raw_container();
+        let count = children.num_children();
+        if context.cache_mouse_pick_masks && (children.known_mask_free() || count == 0) {
+            ruffle_render::profile::work(|w| w.mouse_pick_mask_scans_skipped += 1);
+            return SmallVec::new();
+        }
+        drop(children);
+        ruffle_render::profile::work(|w| w.mouse_pick_mask_children += count as u64);
+        let mut any_mask_depth = false;
         let mut clipped = SmallVec::<[Range<usize>; 1]>::new();
         let mut masks = SmallVec::<[(Depth, bool); 2]>::new();
         for (index, child) in self.iter_render_list().enumerate() {
@@ -2459,10 +2478,17 @@ impl<'gc> MovieClip<'gc> {
                     clipped.push(index..index + 1);
                 }
             }
-            if child.clip_depth() > 0 && child.allow_as_mask() {
+            // An object can change whether it may act as a mask without changing
+            // its position. Only cache the absence of all positive clip depths.
+            let depth = child.clip_depth();
+            any_mask_depth |= depth > 0;
+            if depth > 0 && child.allow_as_mask() {
                 let inside = inside && child.hit_test_shape(context, point, options);
-                masks.push((child.clip_depth(), inside));
+                masks.push((depth, inside));
             }
+        }
+        if context.cache_mouse_pick_masks && !any_mask_depth {
+            self.raw_container().remember_mask_free();
         }
         clipped
     }
@@ -3548,6 +3574,15 @@ impl<'gc> TInteractiveObject<'gc> for MovieClip<'gc> {
         }
 
         if self.visible() {
+            // This method can select a child or its own drawing. An empty clip
+            // has neither, even if an ancestor supplied a mask or scroll rect.
+            if context.cache_mouse_pick_masks
+                && self.num_children() == 0
+                && self.0.drawing.get().is_none()
+            {
+                ruffle_render::profile::work(|w| w.mouse_pick_empty_rejections += 1);
+                return Avm2MousePick::Miss;
+            }
             let this: InteractiveObject<'gc> = self.into();
             let Some(local_matrix) = self.global_to_local_matrix() else {
                 return Avm2MousePick::Miss;

@@ -84,6 +84,9 @@ pub struct Avm1<'gc> {
 
     /// The list of all movie clips in execution order.
     clip_exec_list: Option<MovieClip<'gc>>,
+    /// A detached subtree may carry a marked child back onto the stage later.
+    /// Once an unload is delayed, keep inspecting the live tree on later frames.
+    has_used_delayed_removal: bool,
 
     /// If getBounds / getRect is called on a MovieClip with invalid bounds and the
     /// target space is identical to the origin space, but the target is not the
@@ -121,6 +124,7 @@ impl<'gc> Avm1<'gc> {
             halted: false,
             max_recursion_depth: 255,
             clip_exec_list: None,
+            has_used_delayed_removal: false,
 
             #[cfg(feature = "avm_debug")]
             debug_output: false,
@@ -457,6 +461,11 @@ impl<'gc> Avm1<'gc> {
         self.registers.get_mut(id)
     }
 
+    pub(crate) fn mark_for_delayed_removal(&mut self, child: DisplayObject<'gc>) {
+        self.has_used_delayed_removal = true;
+        child.set_avm1_pending_removal(true);
+    }
+
     /// Find all display objects with negative depth recursively
     ///
     /// If an object is pending removal due to being removed by a removeObject tag on the previous frame,
@@ -481,6 +490,9 @@ impl<'gc> Avm1<'gc> {
     /// Remove all display objects pending removal
     /// See [`find_display_objects_pending_removal`] for details
     fn remove_pending(context: &mut UpdateContext<'gc>) {
+        if !context.avm1.has_used_delayed_removal {
+            return;
+        }
         // Storage for objects to remove
         // Have to do this in two passes to avoid borrow-mut while already borrowed
         let mut out = Vec::new();
@@ -698,5 +710,48 @@ pub fn skip_actions(reader: &mut Reader<'_>, num_actions_to_skip: u8) {
         if let Err(e) = reader.read_action() {
             tracing::warn!("Couldn't skip action: {}", e);
         }
+    }
+}
+
+#[cfg(test)]
+mod delayed_removal_tests {
+    use super::*;
+    use crate::player::PlayerBuilder;
+
+    #[test]
+    fn stage_is_not_traversed_before_the_first_delayed_avm1_removal() {
+        let player = PlayerBuilder::new().build();
+        player
+            .lock()
+            .unwrap()
+            .mutate_with_update_context(|context| {
+                let stage = context.stage;
+                // An outstanding exclusive borrow makes an unnecessary tree walk observable.
+                let _stage_children = stage.raw_container_mut(context.gc());
+                Avm1::remove_pending(context);
+            });
+    }
+
+    #[test]
+    fn a_marked_subtree_attached_after_an_empty_scan_is_still_removed() {
+        let player = PlayerBuilder::new().build();
+        player
+            .lock()
+            .unwrap()
+            .mutate_with_update_context(|context| {
+                let stage = context.stage;
+                let movie = stage.movie();
+                let level = MovieClip::new(movie, context.gc());
+                let detached = MovieClip::new(movie, context.gc());
+                let child = MovieClip::new(movie, context.gc());
+                detached.replace_at_depth(context, child.into(), 7);
+                context.avm1.mark_for_delayed_removal(child.into());
+                Avm1::remove_pending(context);
+                stage.replace_at_depth(context, level.into(), 1);
+                level.replace_at_depth(context, detached.into(), 6);
+                assert!(detached.child_by_depth(7).is_some());
+                Avm1::remove_pending(context);
+                assert!(detached.child_by_depth(7).is_none());
+            });
     }
 }

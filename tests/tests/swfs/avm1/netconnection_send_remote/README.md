@@ -2,7 +2,7 @@
 
 To verify the actual headers sent over the network, run 'server.py'
 from this directory. Then, run 'test.swf' in either Flash Player
-or the Ruffle Desktop player.
+or a native host that embeds Ruffle.
 
 When running under flash player, you'll need to allow the SWF to
 make network connections. On Linux, this can be done by creating

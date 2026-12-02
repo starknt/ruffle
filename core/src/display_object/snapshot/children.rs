@@ -14,6 +14,7 @@ use ruffle_render::{
 use std::{collections::BTreeSet, ops::Range, rc::Rc};
 
 const WIDTH: usize = 16;
+const WIDE_CONTAINER: usize = 128;
 type Block = Rc<CommandList>;
 
 enum SlotEdit {
@@ -309,6 +310,22 @@ pub(in crate::display_object) fn render<'gc>(
     let Some(node) = base.snapshots.node(cache) else {
         return false;
     };
+    if let Some(mut last) = node.streaming_bitmaps.take()
+        && node.live_until.get() != 0
+    {
+        let transform = context.transform_stack.transform();
+        if *last != transform {
+            *last = transform;
+            node.live_until.set(
+                context
+                    .render_epoch
+                    .saturating_add(super::LIVE_RETRY_FRAMES),
+            );
+        }
+        if node.live_until.get() > context.render_epoch {
+            node.streaming_bitmaps.set(Some(last));
+        }
+    }
     if node.live_until.get() > context.render_epoch {
         context.snapshot_barriers += 1;
         return false;
@@ -393,8 +410,27 @@ pub(in crate::display_object) fn render<'gc>(
     let empty = cache.empty();
     let (index, stable_root, output) = if let Some((old, inherited)) = previous {
         let mut index = index.take().unwrap();
-        if count >= 128 && index.dirty.len() > index.scopes.len() / 2 {
+        if count >= WIDE_CONTAINER && index.dirty.len() > index.scopes.len() / 2 {
             node.dense.set(true);
+            return false;
+        }
+        if count >= WIDE_CONTAINER
+            && inherited.contains(Change::TRANSFORM)
+            && container
+                .raw_container()
+                .iter_render_list()
+                .all(|child| matches!(child, DisplayObject::Bitmap(_)))
+        {
+            // Bitmap commands contain the world transform. Moving their parent
+            // would replace every slot and page. Draw in painter order for a
+            // while, then try caching the group again once it has settled.
+            node.streaming_bitmaps.set(Some(Box::new(key.inherited)));
+            node.live_until.set(
+                context
+                    .render_epoch
+                    .saturating_add(super::LIVE_RETRY_FRAMES),
+            );
+            context.snapshot_barriers += 1;
             return false;
         }
         let mut work = std::mem::take(&mut index.dirty);
@@ -569,6 +605,51 @@ mod tests {
 
     thread_local! {
         pub(super) static INSTANCE_MATRICES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[test]
+    fn moving_a_wide_bitmap_row_streams_in_order_and_can_cache_again_at_rest() {
+        use ruffle_render::profile::{RenderMetrics, enter};
+        let movie = crate::tag_utils::SwfMovieData::from_data(
+            include_bytes!("../../../../tests/tests/swfs/native_perf/ordered_bitmaps/test.swf"),
+            "file:///ordered-bitmaps.swf".into(),
+            None,
+            None,
+        )
+        .unwrap();
+        let mut renderer = crate::bitmap::symbol_pixels::tests::renderer(false);
+        renderer.compact_bitmaps = true;
+        let session = PlayerBuilder::new()
+            .with_renderer(renderer)
+            .with_movie(movie)
+            .with_viewport_dimensions(400, 180, 1.)
+            .with_autoplay(true)
+            .build();
+        let mut player = session.lock().unwrap();
+        assert!(player.preload(&mut crate::limits::ExecutionLimit::none()));
+        let metrics = RenderMetrics::default();
+        let _scope = enter(Some(&metrics));
+        for _ in 0..3 {
+            player.run_frame();
+            player.render().unwrap();
+        }
+        let before = metrics.snapshot().work;
+        let moving_frames = 2 * super::super::LIVE_RETRY_FRAMES + 8;
+        for _ in 0..moving_frames {
+            player.run_frame();
+            player.render().unwrap();
+        }
+        let moving = metrics.snapshot().work;
+        assert!(moving.tree_visits >= before.tree_visits + moving_frames * 384);
+        assert_eq!(
+            moving.render_chunks_rebuilt, before.render_chunks_rebuilt,
+            "translated bitmap packets rebuilt the entire child directory on each frame"
+        );
+        // No timeline advance: the displayed group retains its last translation.
+        for _ in 0..super::super::LIVE_RETRY_FRAMES + 4 {
+            player.render().unwrap();
+        }
+        assert!(metrics.snapshot().work.snapshot_hits > moving.snapshot_hits);
     }
 
     #[test]

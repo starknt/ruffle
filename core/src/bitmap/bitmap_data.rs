@@ -7,7 +7,8 @@ use gc_arena::{Collect, Gc, Mutation};
 use ruffle_render::backend::RenderBackend;
 use ruffle_render::bitmap::coverage::Coverage;
 use ruffle_render::bitmap::{
-    Bitmap, BitmapFormat, BitmapHandle, LoaderRequest, PixelRegion, PixelSnapping, SyncHandle,
+    Bitmap, BitmapFormat, BitmapHandle, LoaderRequest, PixelGrid, PixelRegion, PixelSnapping,
+    SyncHandle,
 };
 use ruffle_render::error::{RenderFailure, RenderFailureKind};
 use ruffle_wstr::WStr;
@@ -483,8 +484,39 @@ pub struct BitmapValidity {
     pending: Option<(Box<dyn SyncHandle>, PixelRegion)>,
     failure: Option<RenderFailure>,
     /// Locality hint only: authoritative coverage still decides what is readable.
-    last_pixel_read_tile: Option<(u32, u32)>,
-    coherent_pixel_reads: bool,
+    last_pixel_read: Option<PixelRegion>,
+    grid_reads: std::cell::OnceCell<Box<GridReads>>,
+}
+
+/// Only allocated for GPU-backed scalar reads on a renderer which can gather texels.
+#[derive(Debug, Default)]
+struct GridReads {
+    last: std::cell::Cell<Option<[u32; 2]>>,
+    stride: std::cell::Cell<Option<[i8; 2]>>,
+    /// Never evict a grid on the same GPU version: a wider scan will revisit it on each row.
+    sampled: smallvec::SmallVec<[PixelGrid; 1]>,
+    declined: bool,
+}
+
+impl GridReads {
+    fn step(&self, point: [u32; 2]) -> Option<(u32, bool)> {
+        let last = self.last.replace(Some(point))?;
+        let delta = [
+            i64::from(point[0]) - i64::from(last[0]),
+            i64::from(point[1]) - i64::from(last[1]),
+        ];
+        let stride = match delta {
+            [d @ (-32..=-2 | 2..=32), 0] => Some([d as i8, 0]),
+            [0, d @ (-32..=-2 | 2..=32)] => Some([0, d as i8]),
+            _ => None,
+        };
+        let previous = self.stride.replace(stride);
+        let [dx, dy] = stride?;
+        Some((
+            u32::from(dx.unsigned_abs() + dy.unsigned_abs()),
+            stride == previous,
+        ))
+    }
 }
 impl BitmapValidity {
     fn new(width: u32, height: u32) -> Self {
@@ -493,12 +525,63 @@ impl BitmapValidity {
             gpu: Coverage::empty(width, height),
             pending: None,
             failure: None,
-            last_pixel_read_tile: None,
-            coherent_pixel_reads: false,
+            last_pixel_read: None,
+            grid_reads: Default::default(),
         }
     }
+
+    fn grid_reads_for(&self, width: u32, height: u32) -> Option<&GridReads> {
+        if let Some(reads) = self.grid_reads.get() {
+            return Some(reads);
+        }
+        if self.gpu.pixel_count() < u64::from(PixelGrid::MIN_SAMPLES)
+            || PixelGrid::for_sample([0, 0], width, height, 2).is_none()
+        {
+            return None;
+        }
+        Some(self.grid_reads.get_or_init(Default::default))
+    }
+
+    fn pixel_read_area(&self, pixel: PixelRegion, width: u32, height: u32) -> PixelRegion {
+        const TILE: u32 = 32;
+        const BLOCK: u32 = 128;
+        let Some(last) = self.last_pixel_read else {
+            return pixel;
+        };
+        let (x, y) = (pixel.x_min, pixel.y_min);
+        let mut tile = PixelRegion::for_region(x / TILE * TILE, y / TILE * TILE, TILE, TILE);
+        tile.clamp(width, height);
+        if last.width() == 1 && last.height() == 1 {
+            return if tile.intersects(last) { tile } else { pixel };
+        }
+
+        // Start at the advancing edge, leaving already-read pixels behind.
+        // Neighbouring scan lines share this block (at most 64 KiB).
+        let mut block = PixelRegion::for_region(x / BLOCK * BLOCK, y / BLOCK * BLOCK, BLOCK, BLOCK);
+        if (last.y_min..last.y_max).contains(&y) && tile.x_min == last.x_max {
+            block.x_min = tile.x_min;
+        } else if (last.y_min..last.y_max).contains(&y) && tile.x_max == last.x_min {
+            block.x_max = tile.x_max;
+        } else if (last.x_min..last.x_max).contains(&x) && tile.y_min == last.y_max {
+            block.y_min = tile.y_min;
+        } else if (last.x_min..last.x_max).contains(&x) && tile.y_max == last.y_min {
+            block.y_max = tile.y_max;
+        } else {
+            return pixel;
+        }
+        block.clamp(width, height);
+        // A fragmented block could turn one pixel request into many queue waits.
+        if self.gpu.covers(block) { block } else { tile }
+    }
+
     fn check(&self) -> Result<(), RenderFailure> {
         self.failure.clone().map_or(Ok(()), Err)
+    }
+    fn reset_pixel_reads(&mut self) {
+        self.last_pixel_read = None;
+        if let Some(reads) = self.grid_reads.get_mut() {
+            **reads = GridReads::default();
+        }
     }
     fn is_clean(&self) -> bool {
         self.cpu.is_empty() && self.gpu.is_empty() && self.failure.is_none()
@@ -523,6 +606,26 @@ mod failure_tests {
     #[derive(Debug)]
     struct FailedSync;
     impl SyncHandle for FailedSync {}
+
+    #[test]
+    fn ineligible_bitmap_reads_do_not_allocate_a_grid_tracker() {
+        use crate::bitmap::symbol_pixels::tests::{gpu_fill, grid_renderer};
+        gc_arena::arena::rootless_mutate(|mc| {
+            let mut renderer = grid_renderer();
+            for (extent, dirty_extent) in [(16, 16), (128, 1)] {
+                let bitmap = BitmapData::new(mc, extent, extent, true, 0);
+                let handle = bitmap.bitmap_handle(mc, &mut renderer).unwrap();
+                let dirty = PixelRegion::for_whole_size(dirty_extent, dirty_extent);
+                bitmap.mark_gpu_dirty(mc, gpu_fill(&handle, dirty, [4, 5, 6, 255]), dirty);
+                let view = bitmap.read_pixel(0, 0, &mut renderer).unwrap();
+                assert_eq!(u32::from(view.get_pixel32_raw(0, 0)), 0xff040506);
+                assert!(
+                    view.validity.grid_reads.get().is_none(),
+                    "{extent} bitmap with {dirty_extent} dirty extent"
+                );
+            }
+        });
+    }
 
     #[test]
     fn failed_bitmap_readback_never_exposes_stale_pixels() {
@@ -654,44 +757,103 @@ mod wrapper {
             renderer: &mut dyn RenderBackend,
         ) -> Result<(), RenderFailure> {
             renderer.health().check()?;
-            let mut pixel_read_tile = None;
-            let mut coherent_pixel_reads = false;
+            let requested = area;
+            let mut pixel_read = None;
+            let mut grid = None;
+            let mut probing_stride = false;
             {
                 let read = self.0.borrow();
                 read.validity.check()?;
+                let scalar = prefetch && area.width() == 1 && area.height() == 1;
+                if scalar
+                    && !read.validity.gpu.is_empty()
+                    && renderer.supports_bitmap_grid()
+                    && let Some(reads) = read.validity.grid_reads_for(read.width, read.height)
+                {
+                    let point = [area.x_min, area.y_min];
+                    if reads.sampled.iter().any(|grid| grid.contains(point)) {
+                        return Ok(());
+                    }
+                    // Observe clean points too: earlier regional reads can cover the next
+                    // few samples before the scan reaches its next GPU-owned pixel.
+                    // Bound speculative transfers to four 64 KiB grids per GPU version.
+                    if !reads.declined
+                        && reads.sampled.len() < 4
+                        && let Some((step, repeated)) = reads.step(point)
+                        && let Some(candidate) = ruffle_render::bitmap::PixelGrid::for_sample(
+                            point,
+                            read.width,
+                            read.height,
+                            step,
+                        )
+                        && read.validity.gpu.pixel_count()
+                            >= u64::from(candidate.size()[0] * candidate.size()[1])
+                    {
+                        // Read just the second point while confirming a stride.
+                        // Expanding it to a tile would add unnecessary copies around the first.
+                        probing_stride = !repeated;
+                        grid = repeated.then_some(candidate);
+                    }
+                }
                 // Aliased input operands may already hold a shared pixel view.
                 // A clean region needs no exclusive access to those pixels.
                 if !read.validity.gpu.intersects(area) {
                     return Ok(());
                 }
-                if prefetch
-                    && area.width() == 1
-                    && area.height() == 1
-                    && renderer.supports_bitmap_region_readback()
-                {
-                    // Keep isolated reads exact. Repeated nearby reads amortize the
-                    // queue/map wait over at most 4 KiB, not the whole bitmap.
-                    let tile = (area.x_min / 32 * 32, area.y_min / 32 * 32);
-                    pixel_read_tile = Some(tile);
-                    coherent_pixel_reads = read.validity.coherent_pixel_reads
-                        || read.validity.last_pixel_read_tile == Some(tile);
-                    if coherent_pixel_reads {
-                        area = PixelRegion::for_region(
-                            tile.0,
-                            tile.1,
-                            read.width.saturating_sub(tile.0).min(32),
-                            read.height.saturating_sub(tile.1).min(32),
-                        );
-                    }
+                if scalar && !probing_stride && renderer.supports_bitmap_region_readback() {
+                    area = read.validity.pixel_read_area(area, read.width, read.height);
+                    pixel_read = Some(area);
                 }
             }
             // SAFETY: Only owned pixel/validity data changes; no GC references are written.
             let mut write = unsafe { Write::assume(Gc::as_ref(self.0)) }
                 .unlock()
                 .borrow_mut();
+            if let (Some(grid), Some(handle)) = (grid, write.bitmap_handle.as_ref()) {
+                let started = Instant::now();
+                let result = renderer.read_bitmap_grid(handle, grid).and_then(|bytes| {
+                    renderer.health().check()?;
+                    if let Some(bytes) = bytes {
+                        write.copy_sampled_pixels(grid, &bytes)?;
+                        ruffle_render::profile::bitmap_readback(
+                            bytes.len() as u64,
+                            started.elapsed().as_nanos() as u64,
+                        );
+                        Ok(true)
+                    } else {
+                        Ok(false)
+                    }
+                });
+                let valid = match result {
+                    Ok(valid) => valid,
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            RenderFailureKind::BudgetExceeded | RenderFailureKind::OutOfMemory
+                        ) && renderer.health().check().is_ok() =>
+                    {
+                        false
+                    }
+                    Err(error) => {
+                        let error = renderer.health().record(error);
+                        write.validity.failure = Some(error.clone());
+                        return Err(error);
+                    }
+                };
+                let reads = write.validity.grid_reads.get_mut().unwrap();
+                if valid {
+                    reads.sampled.push(grid);
+                    #[cfg(feature = "egui")]
+                    write.egui_texture.borrow_mut().take();
+                    return Ok(());
+                } else {
+                    reads.declined = true;
+                }
+            }
             let empty = Coverage::empty(write.width, write.height);
             let mut gpu = std::mem::replace(&mut write.validity.gpu, empty);
             let mut fallback_done = false;
+            let mut retry_exact = false;
             let result =
                 gpu.for_each_readback_in(area, |region, parts| -> Result<(), RenderFailure> {
                     if fallback_done {
@@ -710,7 +872,16 @@ mod wrapper {
                                     )
                                 },
                             )
-                            .map_err(|error| error.into_render_failure())?
+                            .map_err(|error| {
+                                let error = error.into_render_failure();
+                                retry_exact = area != requested
+                                    && matches!(
+                                        error.kind(),
+                                        RenderFailureKind::BudgetExceeded
+                                            | RenderFailureKind::OutOfMemory
+                                    );
+                                error
+                            })?
                     } else {
                         None
                     };
@@ -755,6 +926,10 @@ mod wrapper {
                 });
             if let Err(error) = result {
                 write.validity.gpu = gpu;
+                if retry_exact && renderer.health().check().is_ok() {
+                    drop(write);
+                    return self.sync_area(requested, false, renderer);
+                }
                 let error = renderer.health().record(error);
                 write.validity.failure = Some(error.clone());
                 return Err(error);
@@ -767,8 +942,7 @@ mod wrapper {
                 write.validity.pending = None;
             }
             write.validity.gpu = gpu;
-            write.validity.last_pixel_read_tile = pixel_read_tile;
-            write.validity.coherent_pixel_reads = coherent_pixel_reads;
+            write.validity.last_pixel_read = pixel_read;
             #[cfg(feature = "egui")]
             write.egui_texture.borrow_mut().take();
             Ok(())
@@ -830,6 +1004,7 @@ mod wrapper {
             let dirty_rect = (!write.validity.gpu.is_empty()).then(|| write.validity.gpu.bounds());
             write.validity.gpu = Coverage::empty(write.width, write.height);
             write.validity.pending = None;
+            write.validity.reset_pixel_reads();
             #[cfg(feature = "egui")]
             write.egui_texture.borrow_mut().take();
             (self.0, dirty_rect)
@@ -1230,8 +1405,7 @@ impl<'gc> BitmapRawData<'gc> {
             .as_ref()
             .is_some_and(|handle| sync_handle.can_read_current_without_token(handle));
         self.validity.pending = (!live_read).then_some((sync_handle, region));
-        self.validity.last_pixel_read_tile = None;
-        self.validity.coherent_pixel_reads = false;
+        self.validity.reset_pixel_reads();
         self.inform_display_objects(gc_context);
     }
 
@@ -1248,6 +1422,31 @@ impl<'gc> BitmapRawData<'gc> {
         }
         self.validity.cpu.add(region);
         self.inform_display_objects(gc_context);
+    }
+
+    /// Keep sparse samples out of the rectangular dirty mask. Bulk reads can
+    /// still coalesce its regions, and CPU edits are already in the pixel mirror.
+    fn copy_sampled_pixels(&mut self, grid: PixelGrid, bytes: &[u8]) -> Result<(), RenderFailure> {
+        let [cols, rows] = grid.size();
+        if bytes.len() != (cols * rows * 4) as usize {
+            return Err(RenderFailure::new(
+                RenderFailureKind::MapFailed,
+                "incomplete bitmap grid readback",
+            ));
+        }
+        let [x0, y0] = grid.origin();
+        let pixels = &mut self.pixels[..];
+        for (row, samples) in bytes.chunks_exact((cols * 4) as usize).enumerate() {
+            let y = y0 + row as u32 * grid.step();
+            for (col, &[r, g, b, a]) in samples.as_chunks::<4>().0.iter().enumerate() {
+                let x = x0 + col as u32 * grid.step();
+                if self.validity.gpu.intersects(PixelRegion::for_pixel(x, y)) {
+                    pixels[y as usize * self.width as usize + x as usize] =
+                        Color::rgba(r, g, b, if self.transparency { a } else { 255 });
+                }
+            }
+        }
+        Ok(())
     }
 
     pub fn pixels(&self) -> &[Color] {

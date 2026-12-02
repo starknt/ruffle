@@ -41,6 +41,7 @@ use swf::Color;
 use tracing::instrument;
 use wgpu::SubmissionIndex;
 
+mod bitmap_grid;
 mod gradient_glow;
 mod stage;
 use stage::PendingStage;
@@ -382,6 +383,7 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
         let bitmap_residency = crate::bitmap_residency::BitmapResidency::with_runtime(
             &descriptors.runtime,
             descriptors.runtime.config().cache_limit,
+            descriptors.bitmap_residency_policy,
         );
         let filtered_tiles = std::env::var_os("RUFFLE_FILTERED_TILES")
             .is_none_or(|value| value == "1")
@@ -455,6 +457,7 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
             Arc::new(crate::bitmap_residency::BitmapResidency::with_runtime(
                 &self.descriptors.runtime,
                 limit,
+                self.descriptors.bitmap_residency_policy,
             ))
         });
     }
@@ -1081,6 +1084,11 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
                 ruffle_render::profile::NativePhase::SurfaceAcquire,
             );
             self.stage_frame = self.target.get_next_texture()?;
+            if self.stage_frame.is_some()
+                && let Some(cache) = &self.bitmap_residency
+            {
+                cache.begin_frame();
+            }
         }
         Ok(self.stage_frame.is_some())
     }
@@ -1197,6 +1205,13 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
         self.shape_cache.clear();
     }
 
+    fn wants_bitmap_symbol_identity(&self) -> bool {
+        ruffle_render::profile::enabled()
+            || (self.bitmap_residency.is_some()
+                && self.descriptors.bitmap_residency_policy
+                    == crate::bitmap_residency::ResidencyPolicy::Segmented)
+    }
+
     fn cache_immutable_bitmap(&mut self, bitmap: &BitmapHandle) -> bool {
         let Some(cache) = &self.bitmap_residency else {
             return false;
@@ -1230,6 +1245,7 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
         {
             if recipe.is_resident() && self.active_frame.command_encoder.dirty {
                 self.active_frame.submit_direct(&self.descriptors)?;
+                ruffle_render::profile::work(|w| w.submit_bitmap_update += 1);
             }
             recipe.update(bitmap, region)?;
             self.active_frame.operations.record()?;
@@ -1253,8 +1269,8 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
 
         if self.active_frame.command_encoder.dirty {
             self.active_frame.submit_direct(&self.descriptors)?;
+            ruffle_render::profile::work(|w| w.submit_bitmap_update += 1);
         }
-        ruffle_render::profile::uploaded(u64::from(extent.width) * u64::from(extent.height) * 4);
         self.descriptors.queue.write_texture(
             wgpu::TexelCopyTextureInfo {
                 texture: &texture.texture,
@@ -1276,6 +1292,10 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
             extent,
         )?;
 
+        ruffle_render::profile::uploaded(
+            u64::from(extent.width) * u64::from(extent.height) * 4,
+            ruffle_render::profile::BitmapUpload::CpuUpdate,
+        );
         self.finish_bitmap_write(handle)?;
         self.descriptors.runtime.check_health()?;
         Ok(())
@@ -1315,6 +1335,19 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
             return Ok(None);
         }
 
+        let self_copy = source_texture.texture == destination_texture.texture;
+        if self_copy {
+            let scratch_bytes =
+                u64::from(source_region.width()) * u64::from(source_region.height()) * 4;
+            if !self
+                .descriptors
+                .runtime
+                .optional_allocation_fits(scratch_bytes, 2)
+            {
+                return Ok(None);
+            }
+        }
+
         let target = TextureTarget {
             cached_view: None,
             size: wgpu::Extent3d {
@@ -1328,7 +1361,7 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
         };
 
         self.preserve_read_before_write(&destination)?;
-        crate::transfers::copy(
+        let copy = crate::transfers::copy(
             &self.descriptors,
             &mut self.offscreen_texture_pool,
             self.active_frame.command_encoder.record(),
@@ -1336,7 +1369,21 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
             source_region,
             &destination,
             destination_region,
-        )?;
+        );
+        if let Err(error) = copy {
+            // The scratch allocation precedes both copy commands. A competing
+            // allocation can still claim the headroom checked above.
+            if self_copy
+                && matches!(
+                    error.kind(),
+                    RenderFailureKind::BudgetExceeded | RenderFailureKind::OutOfMemory
+                )
+            {
+                self.descriptors.runtime.check_health()?;
+                return Ok(None);
+            }
+            return Err(error.into());
+        }
 
         self.finish_bitmap_write(&destination)?;
         self.active_frame.maybe_flush(&self.descriptors)?;
@@ -1438,6 +1485,7 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
     fn submit_offscreen_draws(&mut self) -> Result<(), RenderFailure> {
         if self.active_frame.command_encoder.dirty {
             self.active_frame.submit_direct(&self.descriptors)?;
+            ruffle_render::profile::work(|w| w.submit_offscreen += 1);
         }
         self.descriptors.runtime.check_health()
     }
@@ -1868,6 +1916,7 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
         self.finish_bitmap_write(&target_handle)?;
         self.active_frame
             .submit_for_target(&self.descriptors, &texture_target, frame_output)?;
+        ruffle_render::profile::work(|w| w.submit_offscreen += 1);
 
         let sync_handle = self.make_queue_sync_handle(
             texture_target,
@@ -1980,6 +2029,18 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
 
     fn supports_bitmap_region_readback(&self) -> bool {
         true
+    }
+
+    fn supports_bitmap_grid(&self) -> bool {
+        self.descriptors.bitmap_grid_enabled
+    }
+
+    fn read_bitmap_grid(
+        &mut self,
+        handle: &BitmapHandle,
+        grid: ruffle_render::bitmap::PixelGrid,
+    ) -> Result<Option<Vec<u8>>, RenderFailure> {
+        self.gather_bitmap_grid(handle, grid)
     }
 
     fn read_bitmap_region(
@@ -2300,6 +2361,7 @@ impl ActiveFrame {
         if self.command_encoder.dirty && pending >= descriptors.runtime.config().transient_watermark
         {
             self.submit_direct(descriptors)?;
+            ruffle_render::profile::work(|w| w.submit_budget += 1);
         }
 
         descriptors.runtime.check_health()?;

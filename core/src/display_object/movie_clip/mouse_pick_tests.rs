@@ -238,3 +238,42 @@ fn empty_container_mouse_pick_benchmark() {
         );
     });
 }
+
+#[test]
+fn a_mask_free_pick_cache_invalidates_on_clip_depth_and_child_edits() {
+    with_tree(|root, ctx| {
+        ctx.cache_mouse_pick_masks = true;
+        let metrics = ruffle_render::profile::RenderMetrics::default();
+        let _scope = ruffle_render::profile::enter(Some(&metrics));
+        let mask = MovieClip::new(root.movie(), ctx.gc());
+        let button = MovieClip::new(root.movie(), ctx.gc());
+        rectangle(mask);
+        rectangle(button);
+        mask.set_x(Twips::new(500));
+        root.replace_at_depth(ctx, mask.into(), 1);
+        root.replace_at_depth(ctx, button.into(), 2);
+        let point = Point::new(Twips::new(100), Twips::new(100));
+        let hit_button = |r| matches!(r, Avm2MousePick::Hit(hit) if hit == button.into());
+        assert!(hit_button(root.mouse_pick_avm2(ctx, point, false)));
+        let visited = metrics.snapshot().work.mouse_pick_mask_children;
+        assert!(visited >= 2);
+        assert!(hit_button(root.mouse_pick_avm2(ctx, point, false)));
+        assert_eq!(metrics.snapshot().work.mouse_pick_mask_children, visited);
+        mask.set_clip_depth(2);
+        assert!(matches!(
+            root.mouse_pick_avm2(ctx, point, false),
+            Avm2MousePick::Miss
+        ));
+        mask.set_clip_depth(0);
+        assert!(hit_button(root.mouse_pick_avm2(ctx, point, false)));
+        let another = MovieClip::new(root.movie(), ctx.gc());
+        rectangle(another);
+        another.set_x(Twips::new(500));
+        another.set_clip_depth(2);
+        root.replace_at_depth(ctx, another.into(), 1);
+        assert!(matches!(
+            root.mouse_pick_avm2(ctx, point, false),
+            Avm2MousePick::Miss
+        ));
+    });
+}

@@ -74,6 +74,7 @@ use ruffle_render::backend::{
 use ruffle_render::commands::CommandList;
 use ruffle_render::quality::StageQuality;
 use ruffle_render::transform::TransformStack;
+use ruffle_scheduler::{FrameBudget, Work};
 use ruffle_video::backend::VideoBackend;
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
@@ -348,6 +349,10 @@ impl PlayerSession {
         self.executor.run();
     }
 
+    pub fn poll_tasks_with_budget(&mut self, budget: &FrameBudget) {
+        self.executor.run_budgeted(budget);
+    }
+
     pub fn pending_tasks(&self) -> usize {
         self.executor.pending_tasks()
     }
@@ -359,6 +364,31 @@ struct ExternalGcPacing {
     /// Backing growth still to charge. Keep bytes so a pressure change can reprice it.
     pending_bytes: f64,
 }
+
+// Sweep visits only objects present when the sweep began. A sustained stream
+// of births during a long sweep survives until the next cycle even when weakly held.
+fn sweep_minimum(cycle: gc_arena::metrics::CompletedCycle) -> Duration {
+    if cycle.remembered < GC_BACKLOG_UNITS as usize {
+        return Duration::ZERO;
+    }
+    let births = cycle.objects.saturating_sub(cycle.remembered);
+    let excess = births.saturating_sub(cycle.remembered / 2);
+    let fraction = (excess as f64 / cycle.remembered as f64).min(1.0);
+    Duration::from_micros((650.0 * fraction) as u64)
+}
+
+fn gc_phase_name(phase: gc_arena::arena::CollectionPhase) -> &'static str {
+    use gc_arena::arena::CollectionPhase;
+    match phase {
+        CollectionPhase::Sleeping => "sleeping",
+        CollectionPhase::Marking => "marking",
+        CollectionPhase::Marked => "marked",
+        CollectionPhase::Sweeping => "sweeping",
+    }
+}
+
+// Below this many outstanding object allocations the normal small slice suffices.
+const GC_BACKLOG_UNITS: f64 = 8192.0;
 
 impl ExternalGcPacing {
     fn schedule(
@@ -404,8 +434,17 @@ pub struct Player {
     gc_memory: ruffle_memory::MemoryLease,
     external_gc: ExternalGcPacing,
     full_gc_requested: bool,
+    pressure_gc_pending: bool,
+    pressure_collection: Option<ruffle_memory::PressureCollection>,
     tick_deadline: Option<Instant>,
+    frame_budget: Option<FrameBudget>,
+    first_logic_start: Option<Instant>,
     gc_serviced_this_tick: bool,
+    sweep_feedback: bool,
+    feedback_grants: u64,
+    idle_sweep_visits: u64,
+    idle_sweep_time: Duration,
+    idle_sweep_freed: u64,
     render_epoch: u64,
     snapshots: crate::display_object::snapshot::Cache,
     /// The version of the player we're emulating.
@@ -427,6 +466,7 @@ pub struct Player {
 
     /// Whether we're emulating the release or the debug build.
     player_mode: PlayerMode,
+    cache_mouse_pick_masks: bool,
 
     run_state: RunState,
     needs_render: bool,
@@ -726,6 +766,7 @@ impl Player {
         self.playback.wall_frame_credit = 0.0;
         self.playback.wall_frame_due = false;
         self.playback.rate = rate;
+        self.frame_budget = None;
         self.audio
             .set_simulated_output(rate != crate::playback::PlaybackRate::Normal);
     }
@@ -754,6 +795,59 @@ impl Player {
     /// One host wake can service several subsystems. Only cooperative work observes
     /// this deadline; a timeline action always runs through its synchronous effects.
     pub fn tick_with_deadline(
+        &mut self,
+        dt: FloatDuration,
+        deadline: Instant,
+    ) -> Result<(), ruffle_render::error::RenderFailure> {
+        self.frame_budget = None;
+        self.drive_tick(dt, deadline)
+    }
+
+    pub fn logical_frame_debt(&self) -> Duration {
+        Duration::from_secs_f64((self.frame_accumulator.as_millis() / 1000.0).max(0.0))
+    }
+
+    /// Earliest completed timeline frame since the last observation.
+    pub fn take_logic_start(&mut self) -> Option<Instant> {
+        self.first_logic_start.take()
+    }
+
+    /// Input callbacks and owner-local futures can call update before the timeline tick.
+    pub fn set_frame_budget(&mut self, budget: FrameBudget) {
+        self.frame_budget = (self.playback.sample_time.is_none()
+            && self.playback.rate == crate::playback::PlaybackRate::Normal)
+            .then_some(budget);
+    }
+
+    pub fn tick_with_budget(
+        &mut self,
+        dt: FloatDuration,
+        budget: FrameBudget,
+    ) -> Result<(), ruffle_render::error::RenderFailure> {
+        let deadline = budget.work_deadline();
+        self.set_frame_budget(budget);
+        // A busy movie can spend the entire work window in ActionScript. Give
+        // existing debt access to the same period's quota before that happens.
+        if !self.full_gc_requested
+            && self.frame_budget.as_ref().is_some_and(|clock| {
+                clock.usage(Work::Gc).units == 0
+                    && (self.pressure_gc_pending
+                        || Instant::now() < clock.work_deadline()
+                        || (self.sweep_feedback && {
+                            let arena = self.gc_arena.borrow();
+                            arena.collection_phase() == gc_arena::arena::CollectionPhase::Sweeping
+                                && !sweep_minimum(arena.metrics().last_completed_cycle()).is_zero()
+                        }))
+            })
+            && (self.pressure_gc_pending
+                || self.gc_arena.borrow().metrics().allocation_debt() > GC_BACKLOG_UNITS)
+        {
+            self.collect_garbage();
+        }
+        self.drive_tick(dt, deadline)
+    }
+
+    fn drive_tick(
         &mut self,
         dt: FloatDuration,
         deadline: Instant,
@@ -889,12 +983,23 @@ impl Player {
 
         while frame < max_frames_per_tick && self.frame_accumulator + tolerance >= frame_duration {
             let timer = Instant::now();
-            if frame != 0 && self.tick_deadline.is_some_and(|end| timer >= end) {
+            if frame != 0
+                && self.tick_deadline.is_some_and(|end| {
+                    let estimate_ms = self
+                        .recent_run_frame_timings
+                        .back()
+                        .copied()
+                        .unwrap_or_default();
+                    timer >= end
+                        || (self.frame_budget.is_some()
+                            && end.duration_since(timer).as_secs_f64() * 1_000.0 < estimate_ms)
+                })
+            {
                 break;
             }
             self.run_frame();
             self.playback.wall_frame_due = false;
-            let elapsed = timer.elapsed().as_millis() as f64;
+            let elapsed = timer.elapsed().as_secs_f64() * 1_000.0;
 
             self.add_frame_timing(elapsed);
 
@@ -1298,6 +1403,10 @@ impl Player {
     }
 
     fn set_run_state(&mut self, state: RunState) {
+        if state == RunState::Suspended {
+            self.pressure_collection = None;
+            self.pressure_gc_pending = false;
+        }
         if state == RunState::Suspended && self.is_playing() {
             self.playback.elapsed = Some(self.playback_time_ms());
             self.playback.credit = 0.;
@@ -1341,8 +1450,83 @@ impl Player {
         self.memory_scope().manager().snapshot()
     }
 
+    pub fn set_mouse_pick_mask_cache(&mut self, enabled: bool) {
+        self.cache_mouse_pick_masks = enabled;
+    }
+
+    pub fn set_sweep_feedback(&mut self, enabled: bool) {
+        self.sweep_feedback = enabled;
+    }
+
     pub fn gc_object_count(&self) -> usize {
         self.gc_arena.borrow().metrics().total_gc_count()
+    }
+
+    /// A constant-time sample for native memory diagnostics. Objects allocated
+    /// since the last sweep are reported separately from its end-of-cycle state.
+    pub fn gc_pacing_observation(&self) -> serde_json::Value {
+        let arena = self.gc_arena.borrow();
+        let metrics = arena.metrics();
+        let last = metrics.last_completed_cycle();
+        serde_json::json!({
+            "phase": gc_phase_name(arena.collection_phase()),
+            "debt": metrics.allocation_debt(),
+            "objects": metrics.total_gc_count(),
+            "heapBytes": metrics.total_gc_bytes(),
+            "feedbackGrants": self.feedback_grants,
+            "idleSweepVisits": self.idle_sweep_visits,
+            "idleSweepUs": self.idle_sweep_time.as_micros() as u64,
+            "idleSweepFreed": self.idle_sweep_freed,
+            "completed": {
+                "number": last.number, "objects": last.objects, "bytes": last.bytes,
+                "allocated": last.allocated, "freed": last.freed, "remembered": last.remembered,
+                "allocatedDuringSweep": last.objects.saturating_sub(last.remembered),
+            },
+        })
+    }
+
+    /// The host calls this only at a mutator safe point before its existing wait.
+    /// Synchronous checkpoints and pressure cycles retain their normal ownership.
+    pub fn pay_idle_sweep(&mut self, budget: &FrameBudget, wake: Instant) {
+        if self.full_gc_requested || self.pressure_gc_pending {
+            return;
+        }
+        let mut arena = self.gc_arena.borrow_mut();
+        let debt = arena.metrics().allocation_debt();
+        if debt <= GC_BACKLOG_UNITS
+            || arena.collection_phase() != gc_arena::arena::CollectionPhase::Sweeping
+        {
+            return;
+        }
+        let start = Instant::now();
+        let Some(grant) = budget.idle_sweep(start, wake) else {
+            return;
+        };
+        let count = arena.metrics().total_gc_count();
+        let deadline = grant.deadline();
+        let _phase = ruffle_render::profile::time(ruffle_render::profile::Phase::Gc);
+        if !arena.pay_sweep_debt_until(|| Instant::now() >= deadline) {
+            return;
+        }
+        let end = Instant::now();
+        grant.finish(end);
+        let remaining = arena.metrics().total_gc_count();
+        self.idle_sweep_visits += 1;
+        self.idle_sweep_time += end - start;
+        self.idle_sweep_freed += count.saturating_sub(remaining) as u64;
+        self.gc_memory
+            .resize(arena.metrics().total_gc_bytes() as u64);
+        if ruffle_render::profile::enabled() {
+            ruffle_render::profile::record_gc(ruffle_render::profile::GcSample {
+                nanos: (end - start).as_nanos() as u64,
+                phase_before: "sweeping",
+                phase_after: gc_phase_name(arena.collection_phase()),
+                objects_before: count,
+                objects_after: remaining,
+                debt_before: debt,
+                debt_after: arena.metrics().allocation_debt(),
+            });
+        }
     }
 
     /// Request collection at the next ordinary post-update safe point.
@@ -2443,6 +2627,7 @@ impl Player {
     /// this in lieu of an unlimited execution limit.
     pub fn preload(&mut self, limit: &mut ExecutionLimit) -> bool {
         self.mutate_with_update_context(|context| {
+            let imports_finished = LoadManager::preload_imports(context, limit);
             let mut did_finish = true;
 
             if let Some(root) = context
@@ -2450,6 +2635,7 @@ impl Player {
                 .root_clip()
                 .and_then(|root| root.as_movie_clip())
             {
+                let was_deferred = limit.is_deferred();
                 let was_root_movie_loaded = root.loaded_bytes() as i32 == root.total_bytes();
                 did_finish = root.preload(context, limit);
                 let is_root_movie_loaded = root.loaded_bytes() as i32 == root.total_bytes();
@@ -2458,7 +2644,7 @@ impl Player {
                 // `init` and `complete` (see `LoaderInfoObject::fire_init_and_complete_events`).
                 if let Some(loader_info) = root
                     .loader_info()
-                    .filter(|_| !was_root_movie_loaded && !is_root_movie_loaded)
+                    .filter(|_| !was_deferred && !was_root_movie_loaded && !is_root_movie_loaded)
                 {
                     let mut activation = Avm2Activation::from_nothing(context);
 
@@ -2479,7 +2665,7 @@ impl Player {
 
             Self::run_actions(context);
 
-            did_finish
+            did_finish && imports_finished
         })
     }
 
@@ -2488,25 +2674,23 @@ impl Player {
         if self.check_render_health().is_err() {
             return;
         }
-        let frame_time = self.frame_time(750_000_000.0);
-        let frame_time = Duration::from_nanos(frame_time as u64);
+        let logic_start = self.frame_budget.as_ref().map(|_| Instant::now());
+        let frame_time = Duration::from_nanos(self.frame_time(750_000_000.0) as u64);
         let frame_time = self.tick_deadline.map_or(frame_time, |end| {
             frame_time.min(end.saturating_duration_since(Instant::now()))
         });
-        let (mut execution_limit, may_execute_while_streaming) = match self.load_behavior {
-            LoadBehavior::Streaming => (
-                ExecutionLimit::with_max_ops_and_time(10000, frame_time),
-                true,
-            ),
-            LoadBehavior::Delayed => (
-                ExecutionLimit::with_max_ops_and_time(10000, frame_time),
-                false,
-            ),
-            LoadBehavior::Blocking => (ExecutionLimit::none(), false),
-        };
+        let may_execute_while_streaming = self.load_behavior == LoadBehavior::Streaming;
         let preload_finished = {
             let _preload = ruffle_render::profile::time(ruffle_render::profile::Phase::Preload);
-            self.preload(&mut execution_limit)
+            if self.load_behavior == LoadBehavior::Blocking {
+                self.preload(&mut ExecutionLimit::none())
+            } else {
+                ExecutionLimit::for_preload(
+                    self.frame_budget.clone().as_ref(),
+                    ExecutionLimit::with_max_ops_and_time(10000, frame_time),
+                    |limit| self.preload(limit),
+                )
+            }
         };
 
         if !preload_finished && !may_execute_while_streaming {
@@ -2546,6 +2730,7 @@ impl Player {
             }
         });
 
+        self.first_logic_start = self.first_logic_start.or(logic_start);
         ruffle_render::profile::logical_frame();
         if self.playback.sample_time.is_some() {
             // Script-visible redraws follow the movie even when the host exports
@@ -2891,6 +3076,7 @@ impl Player {
             let mut update_context = UpdateContext {
                 player_version: this.player_version,
                 player_mode: this.player_mode,
+                cache_mouse_pick_masks: this.cache_mouse_pick_masks,
                 root_swf,
                 library,
                 rng: &mut this.rng,
@@ -2932,6 +3118,10 @@ impl Player {
                 playback: &this.playback,
                 host_playback: &this.host_playback,
                 update_start: Instant::now(),
+                preload_budget: this
+                    .frame_budget
+                    .as_ref()
+                    .filter(|_| this.load_behavior != LoadBehavior::Blocking),
                 max_execution_duration: this.max_execution_duration,
                 focus_tracker: stage.focus_tracker(),
                 times_get_time_called: 0,
@@ -3024,35 +3214,37 @@ impl Player {
         });
         self.update_mouse_state(EnumSet::empty(), false, &mut false);
 
-        // GC
+        self.collect_garbage();
+        rval
+    }
+
+    fn collect_garbage(&mut self) {
         let _gc_time = ruffle_render::profile::time(ruffle_render::profile::Phase::Gc);
         #[cfg(feature = "tracy_avm")]
         let _gc_span = tracy_client::Client::running()
             .map(|client| client.span(tracy_client::span_location!("Aola GC collect_debt"), 0));
         let mut arena = self.gc_arena.borrow_mut();
-        let phase_name = |phase| match phase {
-            gc_arena::arena::CollectionPhase::Sleeping => "sleeping",
-            gc_arena::arena::CollectionPhase::Marking => "marking",
-            gc_arena::arena::CollectionPhase::Marked => "marked",
-            gc_arena::arena::CollectionPhase::Sweeping => "sweeping",
-        };
         let before = ruffle_render::profile::enabled().then(|| {
             (
                 Instant::now(),
-                phase_name(arena.collection_phase()),
+                gc_phase_name(arena.collection_phase()),
                 arena.metrics().total_gc_count(),
                 arena.metrics().allocation_debt(),
             )
         });
-        let (external, pressure, emergency) = self.gc_memory.scope().gc_pressure();
-        let requested = std::mem::take(&mut self.full_gc_requested);
-        if emergency || requested {
+        let (external, pressure, mut request) = self.gc_memory.scope().incremental_gc_pressure();
+        self.pressure_gc_pending = request.is_some() || self.pressure_collection.is_some();
+        if std::mem::take(&mut self.full_gc_requested) {
             // An explicit checkpoint must also reclaim objects that stopped being
             // reachable after the current marking pass (even during an emergency).
-            if requested && arena.collection_phase() != gc_arena::arena::CollectionPhase::Sleeping {
+            if arena.collection_phase() != gc_arena::arena::CollectionPhase::Sleeping {
                 arena.finish_cycle();
             }
             arena.finish_cycle();
+            if let Some(request) = request.take().or(self.pressure_collection.take()) {
+                request.complete();
+            }
+            self.pressure_gc_pending = false;
             self.external_gc = ExternalGcPacing {
                 observed_bytes: external,
                 pending_bytes: 0.0,
@@ -3061,26 +3253,80 @@ impl Player {
             self.external_gc
                 .schedule(arena.metrics(), external, pressure.level);
             let debt = arena.metrics().allocation_debt();
-            if pressure.level >= ruffle_memory::PressureLevel::High {
-                arena.collect_debt();
-            } else if debt > 0.0 {
-                // A large object backlog is common during animation. Increase service
-                // gradually without turning an ordinary sweep into a full-heap pause.
-                let base = if pressure.level == ruffle_memory::PressureLevel::Moderate {
-                    400
-                } else {
-                    200
+            if debt > 0.0 || self.pressure_gc_pending {
+                // Natural debt discounts work already done. During marking it
+                // can approach the live object count without ever exceeding it.
+                use ruffle_memory::PressureLevel;
+                let base = match pressure.level {
+                    PressureLevel::Normal => 200,
+                    PressureLevel::Moderate => 400,
+                    PressureLevel::High | PressureLevel::Critical => 1800,
                 };
-                let heap = arena.metrics().total_gc_count().max(1) as f64;
-                let backlog = ((debt - heap) / heap).clamp(0.0, 1.0);
-                let budget = Duration::from_micros(base + (1_300.0 * backlog) as u64);
+                let half_heap = arena.metrics().total_gc_count() as f64 / 2.0;
+                let backlog =
+                    ((debt - GC_BACKLOG_UNITS) / half_heap.max(GC_BACKLOG_UNITS)).clamp(0.0, 1.0);
+                let slice = Duration::from_micros(base + ((1800 - base) as f64 * backlog) as u64);
                 let started = Instant::now();
-                let deadline = self
-                    .tick_deadline
-                    .map_or(started + budget, |end| end.min(started + budget));
-                if started < deadline || !self.gc_serviced_this_tick {
-                    arena.collect_debt_until(|| Instant::now() >= deadline);
-                    self.gc_serviced_this_tick = true;
+                let urgent = self.pressure_gc_pending || debt > GC_BACKLOG_UNITS;
+                let sweep_floor = if self.sweep_feedback
+                    && debt > GC_BACKLOG_UNITS
+                    && !self.pressure_gc_pending
+                    && arena.collection_phase() == gc_arena::arena::CollectionPhase::Sweeping
+                {
+                    sweep_minimum(arena.metrics().last_completed_cycle())
+                } else {
+                    Duration::ZERO
+                };
+                let mut collect_until = |deadline| {
+                    let expired = || Instant::now() >= deadline;
+                    if let Some(request) = request.take().or(self.pressure_collection.take()) {
+                        if arena.finish_cycle_until(expired) {
+                            request.complete();
+                            self.pressure_gc_pending = false;
+                        } else {
+                            self.pressure_collection = Some(request);
+                        }
+                    } else {
+                        arena.collect_debt_until(expired);
+                    }
+                };
+                if let Some(clock) = &self.frame_budget {
+                    // Under sustained pressure, use spare time across multiple updates.
+                    // Every individual visit still yields after one small slice.
+                    let quota = match (urgent, pressure.level) {
+                        (true, PressureLevel::Critical) => (clock.period() / 2).max(slice),
+                        (true, PressureLevel::High) => (clock.period() / 3).max(slice),
+                        _ => slice,
+                    };
+                    // A second visit uses only time before the ordinary work
+                    // deadline. Each visit retains the same per-slice bound.
+                    let quota = if sweep_floor.is_zero() {
+                        quota
+                    } else {
+                        quota.max((clock.period() / 6).min(slice * 2))
+                    };
+                    let grant = if sweep_floor.is_zero() {
+                        clock.grant(Work::Gc, started, quota)
+                    } else {
+                        clock.grant_sweep(started, quota, sweep_floor)
+                    };
+                    if let Some(grant) = grant {
+                        if !sweep_floor.is_zero()
+                            && grant.deadline() > clock.work_deadline().max(started)
+                        {
+                            self.feedback_grants += 1;
+                        }
+                        collect_until(grant.deadline().min(started + slice));
+                        grant.finish(Instant::now());
+                    }
+                } else {
+                    let deadline = self
+                        .tick_deadline
+                        .map_or(started + slice, |end| end.min(started + slice));
+                    if started < deadline || !self.gc_serviced_this_tick {
+                        collect_until(deadline);
+                        self.gc_serviced_this_tick = true;
+                    }
                 }
             }
         }
@@ -3090,15 +3336,13 @@ impl Player {
             ruffle_render::profile::record_gc(ruffle_render::profile::GcSample {
                 nanos: started.elapsed().as_nanos() as u64,
                 phase_before,
-                phase_after: phase_name(arena.collection_phase()),
+                phase_after: gc_phase_name(arena.collection_phase()),
                 objects_before,
                 objects_after: arena.metrics().total_gc_count(),
                 debt_before,
                 debt_after: arena.metrics().allocation_debt(),
             });
         }
-
-        rval
     }
 
     pub fn flush_shared_objects(&mut self) {
@@ -3735,8 +3979,17 @@ impl PlayerBuilder {
                 gc_memory: scope.track(ruffle_memory::MemoryKind::GcHeap, 0),
                 external_gc: ExternalGcPacing::default(),
                 full_gc_requested: false,
+                pressure_gc_pending: false,
+                pressure_collection: None,
                 tick_deadline: None,
+                frame_budget: None,
+                first_logic_start: None,
                 gc_serviced_this_tick: false,
+                sweep_feedback: false,
+                feedback_grants: 0,
+                idle_sweep_visits: 0,
+                idle_sweep_time: Duration::ZERO,
+                idle_sweep_freed: 0,
                 render_epoch: 0,
                 snapshots: Default::default(),
                 // Backends
@@ -3785,6 +4038,7 @@ impl PlayerBuilder {
                 player_version,
                 player_runtime: self.player_runtime,
                 player_mode: self.player_mode,
+                cache_mouse_pick_masks: false,
                 run_state: if self.autoplay {
                     RunState::Playing
                 } else {
@@ -4008,6 +4262,111 @@ mod tests {
     use ruffle_render::error::{RenderFailure, RenderFailureKind};
 
     #[test]
+    fn sweep_feedback_only_addresses_large_numbers_of_post_cursor_allocations() {
+        use gc_arena::metrics::CompletedCycle;
+        let mut c = CompletedCycle {
+            number: 4,
+            objects: 3_000_000,
+            remembered: 2_000_000,
+            ..Default::default()
+        };
+        assert_eq!(sweep_minimum(c), Duration::ZERO);
+        c.objects = 4_000_000;
+        assert_eq!(sweep_minimum(c), Duration::from_micros(325));
+        c.objects = 8_000_000;
+        assert_eq!(sweep_minimum(c), Duration::from_micros(650));
+        c.remembered = 3;
+        assert_eq!(sweep_minimum(c), Duration::ZERO);
+    }
+
+    #[test]
+    fn idle_sweep_does_not_start_marking_and_preserves_live_objects() {
+        let mut arena =
+            gc_arena::Arena::<gc_arena::Rootable![Option<gc_arena::Gc<'_, u64>>]>::new(|_| None);
+        arena.mutate_root(|mc, root| {
+            *root = Some(gc_arena::Gc::new(mc, 17));
+            for _ in 0..32000 {
+                gc_arena::Gc::new(mc, 1u64);
+            }
+        });
+        assert!(!arena.pay_sweep_debt_until(|| false));
+        arena.finish_marking().unwrap().start_sweeping();
+        let before = arena.metrics().total_gc_count();
+        assert!(!arena.pay_sweep_debt_until(|| true));
+        assert_eq!(arena.metrics().total_gc_count(), before);
+        let mut checks = 0;
+        assert!(arena.pay_sweep_debt_until(|| {
+            checks += 1;
+            checks > 8
+        }));
+        let after = arena.metrics().total_gc_count();
+        assert!(after < before && before - after <= 8);
+        arena.finish_cycle();
+        arena.mutate(|_, root| assert_eq!(**root.as_ref().unwrap(), 17));
+        assert_eq!(arena.metrics().total_gc_count(), 1);
+    }
+
+    #[test]
+    fn completed_sweep_separates_newborn_objects_from_the_visited_heap() {
+        let mut arena = gc_arena::Arena::<gc_arena::Rootable![gc_arena::Gc<'_, u32>]>::new(|mc| {
+            gc_arena::Gc::new(mc, 17)
+        });
+        arena.mutate(|mc, _| {
+            for _ in 0..40 {
+                gc_arena::Gc::new(mc, 19u32);
+            }
+        });
+        arena.finish_marking().unwrap().start_sweeping();
+        arena.mutate(|mc, _| {
+            for _ in 0..32 {
+                gc_arena::Gc::new(mc, 21u32);
+            }
+        });
+        arena.finish_cycle();
+        let first = arena.metrics().last_completed_cycle();
+        assert_eq!((first.remembered, first.objects, first.freed), (1, 33, 40));
+        arena.finish_cycle();
+        let next = arena.metrics().last_completed_cycle();
+        assert_eq!((next.remembered, next.objects, next.freed), (1, 1, 32));
+        arena.mutate(|_, root| assert_eq!(**root, 17));
+    }
+
+    #[test]
+    fn cycle_sample_keeps_completed_sweep_separate_from_current_allocations() {
+        let mut arena =
+            gc_arena::Arena::<gc_arena::Rootable![Option<gc_arena::Gc<'_, u64>>]>::new(|_| None);
+        assert_eq!(arena.metrics().last_completed_cycle().number, 0);
+        arena.mutate_root(|mc, root| {
+            *root = Some(gc_arena::Gc::new(mc, 7));
+            gc_arena::Gc::new(mc, [3u8; 128]);
+        });
+        arena.finish_cycle();
+        let sweep = arena.metrics().last_completed_cycle();
+        assert_eq!(
+            (sweep.number, sweep.objects, sweep.allocated, sweep.freed),
+            (1, 1, 2, 1)
+        );
+        assert_eq!(sweep.bytes, arena.metrics().total_gc_bytes());
+        arena.mutate(|mc, _| {
+            gc_arena::Gc::new(mc, 1u32);
+        });
+        assert_eq!(arena.metrics().last_completed_cycle(), sweep);
+        arena.mutate_root(|_, root| *root = None);
+        arena.finish_cycle();
+        let empty = arena.metrics().last_completed_cycle();
+        assert_eq!(
+            (
+                empty.number,
+                empty.objects,
+                empty.bytes,
+                empty.allocated,
+                empty.freed
+            ),
+            (2, 0, 0, 1, 2)
+        );
+    }
+
+    #[test]
     fn allocation_burst_leaves_work_for_later_updates_and_explicit_gc_can_finish() {
         let session = PlayerBuilder::new().build();
         let mut player = session.lock().unwrap();
@@ -4057,6 +4416,198 @@ mod tests {
         player.mutate_with_update_context(|c| {
             assert!(c.dynamic_root.fetch(&weak).upgrade(c.gc()).is_none());
         });
+    }
+
+    #[test]
+    fn a_critical_pressure_hint_completes_one_cycle_across_realtime_budgets_without_debt() {
+        use gc_arena::{Gc, GcWeak, arena::CollectionPhase};
+        let manager = ruffle_memory::MemoryManager::new(256 << 20);
+        let session = PlayerBuilder::new()
+            .with_memory_manager(manager.clone())
+            .build();
+        let mut player = session.lock().unwrap();
+        player.gc_arena.borrow_mut().finish_cycle();
+        let weak = player.mutate_with_update_context(|c| {
+            let gc = c.gc();
+            let value = Gc::new(gc, 42_u32);
+            let weak = c
+                .dynamic_root
+                .stash::<Rootable![GcWeak<'_, u32>]>(gc, Gc::new(gc, Gc::downgrade(value)));
+            for _ in 0..131_072 {
+                Gc::new(gc, 0_u32);
+            }
+            gc.metrics().adjust_debt(-gc.metrics().allocation_debt());
+            weak
+        });
+        assert_eq!(player.gc_arena.borrow().metrics().allocation_debt(), 0.0);
+        manager.notify_pressure(ruffle_memory::PressureLevel::Critical);
+        let period = Duration::from_millis(16);
+        let mut scheduler = ruffle_scheduler::FrameScheduler::new(period);
+        let start = Instant::now();
+        let expired = scheduler.begin_wake(start - 2 * period);
+        player.set_frame_budget(expired.clone());
+        player.update(|_| {});
+        player.mutate_with_update_context(|c| {
+            assert!(
+                c.dynamic_root.fetch(&weak).upgrade(c.gc()).is_some(),
+                "critical pressure bypassed an exhausted frame budget"
+            );
+        });
+        assert_eq!(expired.usage(Work::Gc).units, 0);
+        for i in 1..=2000 {
+            let budget = scheduler.begin_wake(start + i * period);
+            player
+                .tick_with_budget(FloatDuration::ZERO, budget.clone())
+                .unwrap();
+            assert!(
+                budget.usage(Work::Gc).units > 0,
+                "pressure collection stalled with zero allocation debt"
+            );
+            if player.gc_arena.borrow().collection_phase() == CollectionPhase::Sleeping {
+                player.mutate_with_update_context(|c| {
+                    assert!(c.dynamic_root.fetch(&weak).upgrade(c.gc()).is_none());
+                });
+                let next = scheduler.begin_wake(start + (i + 1) * period);
+                player
+                    .tick_with_budget(FloatDuration::ZERO, next.clone())
+                    .unwrap();
+                assert_eq!(next.usage(Work::Gc).units, 0);
+                return;
+            }
+        }
+        panic!("the forced pressure cycle never completed");
+    }
+
+    #[test]
+    fn a_playing_arena_can_take_over_pressure_when_another_arena_stops() {
+        use gc_arena::{Gc, GcWeak};
+        for first_has_budget in [false, true] {
+            let manager = ruffle_memory::MemoryManager::new(256 << 20);
+            let first = PlayerBuilder::new()
+                .with_memory_manager(manager.clone())
+                .build();
+            let second = PlayerBuilder::new()
+                .with_memory_manager(manager.clone())
+                .build();
+            let mut first = first.lock().unwrap();
+            first.set_is_playing(true);
+            let mut second = second.lock().unwrap();
+            first.gc_arena.borrow_mut().finish_cycle();
+            second.gc_arena.borrow_mut().finish_cycle();
+            first.mutate_with_update_context(|c| {
+                for _ in 0..131_072 {
+                    Gc::new(c.gc(), 42_u32);
+                }
+                c.gc()
+                    .metrics()
+                    .adjust_debt(-c.gc().metrics().allocation_debt());
+            });
+            let weak = second.mutate_with_update_context(|c| {
+                let value = Gc::new(c.gc(), 42_u32);
+                let weak = c.dynamic_root.stash::<Rootable![GcWeak<'_, u32>]>(
+                    c.gc(),
+                    Gc::new(c.gc(), Gc::downgrade(value)),
+                );
+                c.gc()
+                    .metrics()
+                    .adjust_debt(-c.gc().metrics().allocation_debt());
+                weak
+            });
+            manager.notify_pressure(ruffle_memory::PressureLevel::Critical);
+            let period = Duration::from_millis(16);
+            let mut scheduler = ruffle_scheduler::FrameScheduler::new(period);
+            let now = Instant::now();
+            let first_budget = scheduler.begin_wake(if first_has_budget {
+                now
+            } else {
+                now - 2 * period
+            });
+            first.set_frame_budget(first_budget.clone());
+            first.update(|_| {});
+            assert_eq!(first_budget.usage(Work::Gc).units > 0, first_has_budget);
+            if first_has_budget {
+                assert_ne!(
+                    first.gc_arena.borrow().collection_phase(),
+                    gc_arena::arena::CollectionPhase::Sleeping
+                );
+                first.set_is_playing(false);
+            }
+            // No more wakes for the first player. The second has no natural debt.
+            for i in 1..=100 {
+                let budget = scheduler.begin_wake(now + period * i);
+                second.set_frame_budget(budget);
+                second.update(|_| {});
+                if second.mutate_with_update_context(|c| {
+                    c.dynamic_root.fetch(&weak).upgrade(c.gc()).is_none()
+                }) {
+                    break;
+                }
+            }
+            second.mutate_with_update_context(|c| assert!(
+                c.dynamic_root.fetch(&weak).upgrade(c.gc()).is_none(),
+                "an idle arena captured the process pressure request (granted={first_has_budget})"
+            ));
+        }
+    }
+
+    #[test]
+    fn high_pressure_can_use_a_second_gc_slice_in_remaining_frame_time() {
+        let manager = ruffle_memory::MemoryManager::new(256 << 20);
+        let session = PlayerBuilder::new()
+            .with_memory_manager(manager.clone())
+            .build();
+        let mut player = session.lock().unwrap();
+        player.gc_arena.borrow_mut().finish_cycle();
+        player.mutate_with_update_context(|c| {
+            for _ in 0..262_144 {
+                gc_arena::Gc::new(c.gc(), 42_u32);
+            }
+        });
+        manager.notify_pressure(ruffle_memory::PressureLevel::High);
+        let mut scheduler = ruffle_scheduler::FrameScheduler::new(Duration::from_millis(16));
+        let now = Instant::now();
+        let budget = scheduler.begin_wake(now);
+        let slice = Duration::from_micros(1800);
+        budget
+            .grant(Work::Gc, now, slice)
+            .unwrap()
+            .finish(now + slice);
+        let before = player.gc_arena.borrow().metrics().allocation_debt();
+        player.set_frame_budget(budget.clone());
+        player.update(|_| {});
+        let after = player.gc_arena.borrow().metrics().allocation_debt();
+        assert!(
+            after > 0.0 && after < before,
+            "remaining frame time did not service high-pressure debt"
+        );
+        assert_eq!(budget.usage(Work::Gc).units, 2);
+    }
+
+    #[test]
+    fn high_pressure_keeps_the_realtime_gc_backlog_incremental() {
+        let manager = ruffle_memory::MemoryManager::new(256 << 20);
+        let session = PlayerBuilder::new()
+            .with_memory_manager(manager.clone())
+            .build();
+        let mut player = session.lock().unwrap();
+        player.gc_arena.borrow_mut().finish_cycle();
+        player.mutate_with_update_context(|context| {
+            for _ in 0..262_144 {
+                gc_arena::Gc::new(context.gc(), 42_u32);
+            }
+        });
+        manager.notify_pressure(ruffle_memory::PressureLevel::High);
+        let mut scheduler = ruffle_scheduler::FrameScheduler::new(Duration::from_millis(16));
+        let budget = scheduler.begin_wake(Instant::now());
+        let before = player.gc_arena.borrow().metrics().allocation_debt();
+        player.set_frame_budget(budget.clone());
+        player.update(|_| {});
+        let after = player.gc_arena.borrow().metrics().allocation_debt();
+        assert!(
+            after > 0.0 && after < before,
+            "high-pressure debt {before} -> {after}"
+        );
+        assert_ne!(budget.usage(Work::Gc).units, 0);
     }
 
     #[test]

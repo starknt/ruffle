@@ -24,6 +24,7 @@ pub(crate) mod tests;
 #[derive(Debug)]
 pub struct EncodedSymbol {
     data: CompressedBitmap,
+    content: ruffle_memory::ContentId,
     _charge: ruffle_memory::MemoryLease,
 }
 impl Deref for EncodedSymbol {
@@ -44,13 +45,15 @@ impl SymbolImage {
     pub fn new(symbol: Option<ruffle_memory::SymbolId>, data: CompressedBitmap) -> Self {
         let scope = ruffle_memory::MemoryScope::current();
         let store = scope.manager().resources::<EncodedSymbol>();
-        let data = store.intern(data.shared_key(), || {
+        let content = data.shared_key();
+        let data = store.intern(content, || {
             let charge = scope.manager().shared().track(
                 ruffle_memory::MemoryKind::EncodedBitmap,
                 data.capacity() as u64,
             );
             std::sync::Arc::new(EncodedSymbol {
                 data,
+                content,
                 _charge: charge,
             })
         });
@@ -73,6 +76,22 @@ impl SymbolImage {
             renderer
                 .register_bitmap_with_usage(decoded, ruffle_render::backend::BitmapUsage::Symbol)
         })?;
+        if renderer.wants_bitmap_symbol_identity()
+            && let Some(id) = self.symbol
+        {
+            let previous = self
+                .view
+                .borrow()
+                .as_ref()
+                .map(|weak| weak.as_ptr().cast::<()>() as usize);
+            h.0.trace_symbol_view(
+                ruffle_render::bitmap::BitmapSymbol {
+                    id,
+                    content: self.data.content,
+                },
+                previous,
+            );
+        }
         *self.view.borrow_mut() = Some(std::sync::Arc::downgrade(&h.0));
         Ok(h)
     }

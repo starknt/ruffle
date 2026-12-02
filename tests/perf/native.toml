@@ -31,6 +31,10 @@ name = "static_tree"
 path = "../tests/swfs/native_perf/static_tree"
 
 [[case]]
+name = "translated_tree"
+path = "../tests/swfs/native_perf/translated_tree"
+
+[[case]]
 name = "dirty_1_percent"
 path = "../tests/swfs/native_perf/dirty_1_percent"
 
@@ -77,3 +81,7 @@ path = "../tests/swfs/native_perf/dirty_scattered"
 [[case]]
 name = "wide_single_edit"
 path = "../tests/swfs/native_perf/wide_single_edit"
+
+[[case]]
+name = "bitmap_grid_scan"
+path = "../tests/swfs/native_perf/bitmap_grid_scan"

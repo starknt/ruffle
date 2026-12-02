@@ -11,15 +11,3 @@ files:
     dest: /core/%original_file_name%
     type: ftl
     update_option: update_as_unapproved
-
-  - source: /desktop/assets/texts/en-US/*.ftl
-    translation: /desktop/assets/texts/%locale%/%original_file_name%
-    dest: /desktop/%original_file_name%
-    type: ftl
-    update_option: update_as_unapproved
-
-  - source: /desktop/packages/linux/locale/*.pot
-    translation: /desktop/packages/linux/locale/%file_name%/%two_letters_code%.po
-    dest: /desktop/linux/%original_file_name%
-    type: gettext
-    update_option: update_as_unapproved

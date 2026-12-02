@@ -31,6 +31,36 @@ work_counters!(
     mask_passes,
     filter_passes,
     compute_filter_passes,
+    bitmap_grid_dispatches,
+    mouse_pick_mask_children,
+    mouse_pick_mask_scans_skipped,
+    mouse_pick_empty_rejections,
+    bitmap_first_upload_bytes,
+    bitmap_reupload_after_eviction_bytes,
+    bitmap_cpu_update_bytes,
+    bitmap_unknown_upload_bytes,
+    stage3d_draw_requests,
+    stage3d_skipped_draws,
+    stage3d_indexed_draws,
+    stage3d_passes,
+    stage3d_draw_submits,
+    stage3d_clear_submits,
+    stage3d_pipeline_creates,
+    stage3d_pipeline_create_ns,
+    stage3d_pipeline_hits,
+    stage3d_binding_updates,
+    bitmap_split_uv_range,
+    blend_full_shader_copies,
+    blend_full_builtin_copies,
+    blend_full_builtin_pixels,
+    blend_full_shader_pixels,
+    blend_bounded_pixels,
+    submit_stage,
+    submit_bitmap_update,
+    submit_readback,
+    submit_offscreen,
+    submit_budget,
+    submit_stage_preserve,
     filter_cache_draw_copies,
     filter_cache_transfers,
     filter_cache_direct_outputs,
@@ -127,9 +157,10 @@ pub enum NativePhase {
     SubmissionFenceWait,
     ReclaimWait,
     ReadbackWait,
+    StagePassEncode,
 }
 impl NativePhase {
-    pub const NAMES: [&'static str; 13] = [
+    pub const NAMES: [&'static str; 14] = [
         "encoderFinish",
         "submitLock",
         "queueSubmit",
@@ -143,6 +174,7 @@ impl NativePhase {
         "submissionFenceWait",
         "reclaimWait",
         "readbackWait",
+        "stagePassEncode",
     ];
 }
 
@@ -170,6 +202,10 @@ impl Counters {
         work: RenderWork,
         timings: &[Timing; NativePhase::NAMES.len()],
     ) {
+        self.upload_bytes += work.bitmap_first_upload_bytes
+            + work.bitmap_reupload_after_eviction_bytes
+            + work.bitmap_cpu_update_bytes
+            + work.bitmap_unknown_upload_bytes;
         self.work.add(work);
         for (total, worker) in self.native_timings.iter_mut().zip(timings) {
             total.samples += worker.samples;
@@ -434,6 +470,8 @@ pub fn record_native_resources(stats: NativeResources) {
 
 #[derive(Clone, Copy, Default, Debug)]
 pub struct BitmapResidencyStats {
+    pub protected_bytes: u64,
+    pub promotions: u64,
     pub retained_bytes: u64,
     pub retained_entries: usize,
     pub hits: u64,
@@ -578,10 +616,28 @@ pub fn record_gc(sample: GcSample) {
         }
     });
 }
-pub fn uploaded(bytes: u64) {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BitmapUpload {
+    First,
+    AfterEviction,
+    CpuUpdate,
+    Unknown,
+}
+
+pub fn uploaded(bytes: u64, source: BitmapUpload) {
     CURRENT.with_borrow(|m| {
         if let Some(m) = m {
-            m.0.borrow_mut().upload_bytes += bytes;
+            let mut counters = m.0.borrow_mut();
+            counters.upload_bytes += bytes;
+            let field = match source {
+                BitmapUpload::First => &mut counters.work.bitmap_first_upload_bytes,
+                BitmapUpload::AfterEviction => {
+                    &mut counters.work.bitmap_reupload_after_eviction_bytes
+                }
+                BitmapUpload::CpuUpdate => &mut counters.work.bitmap_cpu_update_bytes,
+                BitmapUpload::Unknown => &mut counters.work.bitmap_unknown_upload_bytes,
+            };
+            *field += bytes;
         }
     });
 }

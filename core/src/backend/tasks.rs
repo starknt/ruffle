@@ -1,10 +1,10 @@
 //! Player-thread futures may capture AVM handles. Hosts drive them outside the player lock.
 use crate::loader::Error;
-use futures::executor::{LocalPool, LocalSpawner};
+use async_executor::LocalExecutor as TaskPool;
+use futures::task::AtomicWaker;
 pub use futures::task::SpawnError;
-use futures::task::{AtomicWaker, LocalSpawn, LocalSpawnExt};
 use std::cell::Cell;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::sync::Arc;
 use std::task::{Context, Wake, Waker};
 
@@ -26,7 +26,7 @@ pub trait TaskSpawner {
 
 #[derive(Default)]
 pub struct LocalExecutor {
-    pool: LocalPool,
+    pool: Rc<TaskPool<'static>>,
     pending: Rc<Cell<usize>>,
 }
 
@@ -37,7 +37,7 @@ impl LocalExecutor {
 
     pub fn spawner(&self) -> LocalTaskSpawner {
         LocalTaskSpawner {
-            spawner: self.pool.spawner(),
+            spawner: Rc::downgrade(&self.pool),
             pending: self.pending.clone(),
         }
     }
@@ -46,14 +46,34 @@ impl LocalExecutor {
         self.pending.get()
     }
 
+    /// Returns true when the next period should retry work denied by the budget.
+    pub fn run_budgeted(&mut self, budget: &ruffle_scheduler::FrameBudget) -> bool {
+        // Sleeping futures do not cause busy wakes. A runnable which wakes itself
+        // again goes to the tail, and each poll must acquire its own allowance.
+        while self.pending_tasks() != 0 {
+            let Some(grant) = budget.grant(
+                ruffle_scheduler::Work::Executor,
+                std::time::Instant::now(),
+                budget.period() / 8,
+            ) else {
+                return true;
+            };
+            if !self.pool.try_tick() {
+                break;
+            }
+            grant.finish(std::time::Instant::now());
+        }
+        false
+    }
+
     pub fn run(&mut self) {
-        self.pool.run_until_stalled();
+        while self.pool.try_tick() {}
     }
 }
 
 #[derive(Clone)]
 pub struct LocalTaskSpawner {
-    spawner: LocalSpawner,
+    spawner: Weak<TaskPool<'static>>,
     pending: Rc<Cell<usize>>,
 }
 
@@ -85,7 +105,7 @@ impl LocalTaskSpawner {
         mut task: PlayerTask,
         notify: impl Fn() -> Result<(), SpawnError> + Send + Sync + 'static,
     ) -> Result<(), SpawnError> {
-        self.spawner.status_local()?;
+        self.spawner.upgrade().ok_or_else(SpawnError::shutdown)?;
         notify()?;
         let wake = Arc::new(HostWake {
             local: AtomicWaker::new(),
@@ -109,20 +129,47 @@ impl Drop for PendingTask {
 
 impl TaskSpawner for LocalTaskSpawner {
     fn try_spawn(&self, task: PlayerTask) -> Result<(), SpawnError> {
+        let pool = self.spawner.upgrade().ok_or_else(SpawnError::shutdown)?;
         self.pending.set(self.pending.get() + 1);
         let pending = PendingTask(self.pending.clone());
-        self.spawner.spawn_local(async move {
+        pool.spawn(async move {
             let _pending = pending;
             if let Err(error) = task.await {
                 tracing::error!("Asynchronous player error: {error}");
             }
         })
+        .detach();
+        Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_cooperative_step_polls_only_one_ready_future() {
+        let mut executor = LocalExecutor::new();
+        let calls = Rc::new(Cell::new(0));
+        for _ in 0..3 {
+            let calls = calls.clone();
+            executor.spawner().spawn(Box::pin(async move {
+                calls.set(calls.get() + 1);
+                Ok(())
+            }));
+        }
+        let start = std::time::Instant::now();
+        let period = std::time::Duration::from_millis(2);
+        let mut clock = ruffle_scheduler::FrameScheduler::new(period);
+        for n in 0..2 {
+            let budget = clock.begin_wake(start - (3 - n) * period);
+            executor.run_budgeted(&budget);
+        }
+        let overdue = clock.begin_wake(start - period);
+        executor.run_budgeted(&overdue);
+        assert_eq!(calls.get(), 1);
+        assert_eq!(executor.pending_tasks(), 2);
+    }
 
     #[test]
     fn native_event_loop_wakes_for_io_and_closing_drops_a_sleeping_task() {
