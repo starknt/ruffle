@@ -320,6 +320,119 @@ mod bitmap_cache_tests {
     use crate::bitmap::symbol_pixels::tests::renderer;
 
     #[test]
+    fn same_value_place_modify_preserves_the_parent_raster_and_changed_inputs_invalidate_it() {
+        let player = crate::player::PlayerBuilder::new().build();
+        player
+            .lock()
+            .unwrap()
+            .mutate_with_update_context(|context| {
+                let parent = MovieClip::new(context.stage.movie(), context.gc());
+                let child = Graphic::empty(context);
+                parent.replace_at_depth(context, child.into(), 1);
+                parent.set_bitmap_cached_preference(true);
+                let mut renderer = renderer(false);
+                let mut clean_parent = || {
+                    parent.base().clear_invalidate_flag();
+                    parent
+                        .base()
+                        .bitmap_cache_mut()
+                        .get_or_insert_default()
+                        .update(
+                            &mut renderer,
+                            Matrix::IDENTITY,
+                            8,
+                            8,
+                            8,
+                            8,
+                            Point::new(0, 0),
+                            10,
+                        );
+                };
+                let dirty = || {
+                    parent
+                        .base()
+                        .bitmap_cache_mut()
+                        .as_ref()
+                        .unwrap()
+                        .content_changed(&Matrix::IDENTITY, 8, 8)
+                };
+                // Parse an actual PlaceObject2 move at depth 1 with the identity matrix.
+                let mut placement = swf::read::Reader::new(&[0x05, 1, 0, 0], 8)
+                    .read_place_object_2_or_3(2)
+                    .unwrap();
+                let metrics = ruffle_render::profile::RenderMetrics::default();
+                let _scope = ruffle_render::profile::enter(Some(&metrics));
+                context.skip_redundant_place_notifications = false;
+                clean_parent();
+                child.apply_place_object(context, &placement);
+                assert!(
+                    dirty(),
+                    "the control must retain the original timeline invalidation"
+                );
+                context.skip_redundant_place_notifications = true;
+                clean_parent();
+                child.apply_place_object(context, &placement);
+                assert!(
+                    !dirty(),
+                    "a repeated timeline matrix dirtied the parent raster"
+                );
+                placement.matrix.as_mut().unwrap().tx = Twips::new(20);
+                child.apply_place_object(context, &placement);
+                assert!(
+                    dirty(),
+                    "a child's actual translation must invalidate the parent raster"
+                );
+                clean_parent();
+                placement.matrix = None;
+                placement.color_transform = Some(ColorTransform::IDENTITY);
+                child.apply_place_object(context, &placement);
+                assert!(
+                    !dirty(),
+                    "a repeated timeline color dirtied the parent raster"
+                );
+                placement.color_transform.as_mut().unwrap().r_add = 30;
+                child.apply_place_object(context, &placement);
+                assert!(
+                    dirty(),
+                    "a changed child color must invalidate the parent raster"
+                );
+                let counts = metrics.snapshot().work;
+                assert_eq!(counts.place_same_matrix_notifications, 2);
+                assert_eq!(counts.place_same_color_notifications, 1);
+                assert_eq!(counts.place_same_parent_cache_dirties, 1);
+                assert_eq!(counts.place_same_parent_cache_preserved, 2);
+
+                // Replacing the underlying symbol or carrying other timeline state
+                // keeps the original notification, even if color compares equal.
+                clean_parent();
+                placement.action = swf::PlaceObjectAction::Replace(2);
+                child.apply_place_object(context, &placement);
+                assert!(dirty());
+                clean_parent();
+                placement.action = swf::PlaceObjectAction::Modify;
+                placement.ratio = Some(0);
+                child.apply_place_object(context, &placement);
+                assert!(dirty());
+
+                // EditText explicitly invalidates its contents from set_matrix.
+                // Its child's flag can still be set when a parent raster is rebuilt.
+                let text = EditText::new(context, context.stage.movie(), 0.0, 0.0, 8.0, 8.0);
+                parent.replace_at_depth(context, text.into(), 2);
+                text.invalidate_cached_bitmap();
+                clean_parent();
+                placement.depth = 2;
+                placement.ratio = None;
+                placement.matrix = Some(swf::Matrix::IDENTITY);
+                placement.color_transform = None;
+                text.apply_place_object(context, &placement);
+                assert!(
+                    dirty(),
+                    "the EditText matrix setter must invalidate its parent"
+                );
+            });
+    }
+
+    #[test]
     fn uncached_display_objects_reserve_only_a_pointer_for_bitmap_cache() {
         let base = DisplayObjectBase::default();
         let bytes = std::mem::size_of_val(&base.cell.borrow().cache);
@@ -1541,6 +1654,41 @@ struct DrawCacheInfo {
 fn invalidate_bitmap(this: DisplayObject<'_>, change: snapshot::Change) {
     this.base().invalidate_component(change);
     invalidate_raster(this);
+}
+
+/// Keep the setter's own invalidation (including EditText) and observe only the
+/// subsequent timeline notification to the immediate parent.
+fn invalidate_placement_parent(
+    parent: DisplayObject<'_>,
+    same_value: bool,
+    property: snapshot::Change,
+    skip_redundant: bool,
+) {
+    if same_value {
+        ruffle_render::profile::work(|w| {
+            if property == snapshot::Change::TRANSFORM {
+                w.place_same_matrix_notifications += 1;
+            } else {
+                w.place_same_color_notifications += 1;
+            }
+            let base = parent.base();
+            if !base.contains_flag(DisplayObjectFlags::CACHE_INVALIDATED)
+                && base.cell.borrow().cache.as_ref().is_some_and(|cache| {
+                    !cache.matrix_a.is_nan() && (cache.bitmap.is_some() || cache.retained.is_some())
+                })
+            {
+                if skip_redundant {
+                    w.place_same_parent_cache_preserved += 1;
+                } else {
+                    w.place_same_parent_cache_dirties += 1;
+                }
+            }
+        });
+        if skip_redundant {
+            return;
+        }
+    }
+    parent.invalidate_cached_bitmap();
 }
 
 // A typed transform, color or visibility edit already notified the stage
@@ -3577,18 +3725,44 @@ pub trait TDisplayObject<'gc>:
     fn apply_place_object(self, context: &mut UpdateContext<'gc>, place_object: &swf::PlaceObject) {
         // PlaceObject tags only apply if this object has not been dynamically moved by AS code.
         if !self.transformed_by_script() {
+            // A replace can change a symbol's geometry without changing its transform.
+            // Keep the original invalidation for mixed-property timeline tags as well.
+            let check_same = (context.skip_redundant_place_notifications
+                || ruffle_render::profile::enabled())
+                && place_object.action == swf::PlaceObjectAction::Modify
+                && place_object.ratio.is_none()
+                && place_object.is_bitmap_cached.is_none()
+                && place_object.blend_mode.is_none()
+                && place_object.is_visible.is_none()
+                && place_object.background_color.is_none()
+                && place_object.filters.is_none();
             if let Some(matrix) = place_object.matrix {
-                self.set_matrix(matrix.into());
+                let matrix = matrix.into();
+                // EditText also invalidates its raster in set_matrix. Its own
+                // once-per-frame flag can stop that walk before a clean parent.
+                let same = check_same
+                    && !matches!(self.into(), DisplayObject::EditText(_))
+                    && self.base().matrix() == matrix;
+                self.set_matrix(matrix);
                 if let Some(parent) = self.parent() {
-                    // Self-transform changes are automatically handled,
-                    // we only want to inform ancestors to avoid unnecessary invalidations for tx/ty
-                    parent.invalidate_cached_bitmap();
+                    invalidate_placement_parent(
+                        parent,
+                        same,
+                        snapshot::Change::TRANSFORM,
+                        context.skip_redundant_place_notifications,
+                    );
                 }
             }
             if let Some(color_transform) = &place_object.color_transform {
+                let same = check_same && self.base().color_transform() == *color_transform;
                 self.set_color_transform(*color_transform);
                 if let Some(parent) = self.parent() {
-                    parent.invalidate_cached_bitmap();
+                    invalidate_placement_parent(
+                        parent,
+                        same,
+                        snapshot::Change::COLOR,
+                        context.skip_redundant_place_notifications,
+                    );
                 }
             }
             if let Some(ratio) = place_object.ratio {

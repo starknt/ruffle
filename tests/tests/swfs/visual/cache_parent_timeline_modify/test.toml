@@ -1,0 +1,20 @@
+num_ticks = 4
+
+[player_options]
+with_renderer = { optional = false, quality = "high" }
+
+[image_comparisons.initial]
+trigger = 1
+tolerance = 0
+
+[image_comparisons.unchanged]
+trigger = 2
+tolerance = 0
+
+[image_comparisons.moved]
+trigger = 3
+tolerance = 0
+
+[image_comparisons.unchanged_moved]
+trigger = 4
+tolerance = 0

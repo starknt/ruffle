@@ -117,10 +117,7 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
         self.pending_stage = None;
         // The VM has already marked these cache entries current. Their writes
         // stay on the ordered encoder even if the final picture has to wait.
-        {
-            let _timer = native_time(NativePhase::StageCacheEncode);
-            self.encode_stage_caches(cache_entries, true)?;
-        }
+        self.encode_stage_caches(cache_entries, true)?;
         let route = self.stage_draw_route(&commands, self.target.format());
         let prepared = {
             let _timer = native_time(NativePhase::StageSnapshotCapture);
@@ -383,6 +380,10 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
         cache_entries: Vec<BitmapCacheEntry>,
         packet: bool,
     ) -> Result<(), RenderFailure> {
+        let _timer = ruffle_render::profile::native_time(
+            ruffle_render::profile::NativePhase::StageCacheEncode,
+        );
+        ruffle_render::profile::work(|w| w.cache_encode_entries += cache_entries.len() as u64);
         self.descriptors.runtime.check_health()?;
         let repeated_tiles = self
             .filtered_tiles
@@ -448,6 +449,9 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
                 if let Some(cache) = cache {
                     cache.finish_redraw(history);
                 }
+                if offscreen_quality.is_none() {
+                    ruffle_render::profile::work(|w| w.cache_unchanged_skips += 1);
+                }
                 continue;
             };
             self.preserve_read_before_write(&entry.handle)?;
@@ -470,8 +474,8 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
                     &texture.texture,
                     self.active_frame.command_encoder.record(),
                 ) {
-                    ruffle_render::profile::work(|w| w.filtered_tile_hits += 1);
                     self.finish_bitmap_write(&entry.handle)?;
+                    ruffle_render::profile::work(|w| w.filtered_tile_hits += 1);
                     if let Some(cache) = cache {
                         cache
                             .tile_id
@@ -652,6 +656,15 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
             }
             drop(scope);
             self.finish_bitmap_write(&entry.handle)?;
+            if offscreen_quality.is_none() {
+                ruffle_render::profile::work(|w| {
+                    if partial {
+                        w.cache_partial_redraws += 1;
+                    } else {
+                        w.cache_full_redraws += 1;
+                    }
+                });
+            }
             if let (Some(tiles), Some(input), Some(cache)) = (&mut self.filtered_tiles, tile, cache)
                 && let Some(id) = tiles.store(
                     input,

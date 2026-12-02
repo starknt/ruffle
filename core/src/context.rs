@@ -87,6 +87,7 @@ pub struct UpdateContext<'gc> {
 
     pub player_mode: PlayerMode,
     pub cache_mouse_pick_masks: bool,
+    pub skip_redundant_place_notifications: bool,
 
     /// Requests that the player re-renders after this execution (e.g. due to `updateAfterEvent`).
     pub needs_render: &'gc mut bool,

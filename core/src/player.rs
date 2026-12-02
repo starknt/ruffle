@@ -467,6 +467,7 @@ pub struct Player {
     /// Whether we're emulating the release or the debug build.
     player_mode: PlayerMode,
     cache_mouse_pick_masks: bool,
+    skip_redundant_place_notifications: bool,
 
     run_state: RunState,
     needs_render: bool,
@@ -1452,6 +1453,10 @@ impl Player {
 
     pub fn set_mouse_pick_mask_cache(&mut self, enabled: bool) {
         self.cache_mouse_pick_masks = enabled;
+    }
+
+    pub fn skip_redundant_place_notifications(&self) -> bool {
+        self.skip_redundant_place_notifications
     }
 
     pub fn set_sweep_feedback(&mut self, enabled: bool) {
@@ -3077,6 +3082,7 @@ impl Player {
                 player_version: this.player_version,
                 player_mode: this.player_mode,
                 cache_mouse_pick_masks: this.cache_mouse_pick_masks,
+                skip_redundant_place_notifications: this.skip_redundant_place_notifications,
                 root_swf,
                 library,
                 rng: &mut this.rng,
@@ -4039,6 +4045,11 @@ impl PlayerBuilder {
                 player_runtime: self.player_runtime,
                 player_mode: self.player_mode,
                 cache_mouse_pick_masks: false,
+                skip_redundant_place_notifications: std::env::var_os(
+                    "RUFFLE_PLACEOBJECT_SAME_VALUE",
+                )
+                .as_deref()
+                    == Some("1".as_ref()),
                 run_state: if self.autoplay {
                     RunState::Playing
                 } else {

@@ -112,6 +112,23 @@ by `native-perf` takes the explicit settings above. On either host
 40 identical rectangles. The translation case moves only the root by one
 pixel. The partial-update case moves 20 children per frame.
 
+`stageCacheEncode` measures stage bitmap-cache encoding on both direct submission
+and packet capture. `cache_redraws` counts display-list recordings in the VM.
+For a successfully encoded stage, `cache_encode_entries` is the sum of
+`cache_unchanged_skips`, `filtered_tile_hits`, `cache_partial_redraws` and
+`cache_full_redraws`. A filter halo that expands the input to the whole target
+counts as a full redraw.
+
+Compare the same binary with `RUFFLE_PLACEOBJECT_SAME_VALUE=0` and `=1` to
+measure parent invalidations from repeated timeline matrix and color values.
+The default is `0`. `place_same_matrix_notifications` and
+`place_same_color_notifications` count eligible notifications.
+`place_same_parent_cache_dirties` counts those that dirty an existing clean
+immediate-parent raster in the control. `place_same_parent_cache_preserved`
+counts notifications arriving while such a raster remains clean in the
+candidate. Several notifications can refer to the same raster before its next
+draw. Compare actual recordings, redraw outcomes and pixels as well.
+
 `nativeNs.preparation` measures owner-thread CPU preparation and joining, excluding
 GPU publication; it does not sum worker durations. `nativeResources` reports the
 shared device's logical states, resource classes, retry/failure and worker counts.

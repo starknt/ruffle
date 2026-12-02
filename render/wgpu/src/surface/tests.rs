@@ -6066,7 +6066,10 @@ fn bitmap_cache_partial_redraw_clears_old_pixels_and_replays_all_translucent_con
             );
             commands
         };
-        for (index, position) in [Some(6.25), Some(18.75), None].into_iter().enumerate() {
+        for (index, position) in [Some(6.25), Some(18.75), None, None]
+            .into_iter()
+            .enumerate()
+        {
             let metrics = ruffle_render::profile::RenderMetrics::default();
             let pixels = {
                 let _scope = ruffle_render::profile::enter(Some(&metrics));
@@ -6127,6 +6130,21 @@ fn bitmap_cache_partial_redraw_clears_old_pixels_and_replays_all_translucent_con
                 reference.capture_frame().unwrap().unwrap().into_raw(),
                 "quality {quality:?}, update {index}"
             );
+            let cache_phase = ruffle_render::profile::NativePhase::StageCacheEncode as usize;
+            assert_eq!(
+                metrics.snapshot().native_timings[cache_phase].samples,
+                1,
+                "direct stage must time cache encoding exactly once"
+            );
+            let work = metrics.snapshot().work;
+            assert_eq!(work.cache_encode_entries, 1);
+            assert_eq!(work.cache_full_redraws, u64::from(index == 0));
+            assert_eq!(
+                work.cache_partial_redraws,
+                u64::from(index == 1 || index == 2)
+            );
+            assert_eq!(work.cache_unchanged_skips, u64::from(index == 3));
+            assert_eq!(work.filtered_tile_hits, 0);
             if index > 0 {
                 assert!(
                     metrics.snapshot().work.offscreen_pixels < 128 * 128,
