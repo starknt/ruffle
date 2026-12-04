@@ -480,6 +480,57 @@ mod bitmap_cache_tests {
     }
 
     #[test]
+    fn empty_filtered_child_does_not_expand_its_parents_bitmap_cache() {
+        let player = crate::player::PlayerBuilder::new()
+            .with_viewport_dimensions(64, 64, 1.0)
+            .with_scale_mode(StageScaleMode::NoScale, true)
+            .build();
+        let mut player = player.lock().unwrap();
+        player.mutate_with_update_context(|context| {
+            let movie = context.stage.movie();
+            let parent = MovieClip::new(movie, context.gc());
+            parent.set_bitmap_cached_preference(true);
+            let sibling = EditText::new(context, movie, 0.0, 0.0, 32.0, 16.0);
+            parent.replace_at_depth(context, sibling.into(), 1);
+            let empty = MovieClip::new(movie, context.gc());
+            empty.set_filters(Box::new([Filter::BlurFilter(swf::BlurFilter {
+                blur_x: swf::Fixed16::from_f32(4.0),
+                blur_y: swf::Fixed16::from_f32(4.0),
+                flags: swf::BlurFilterFlags::from_passes(1),
+            })]));
+            parent.replace_at_depth(context, empty.into(), 2);
+            context.stage.replace_at_depth(context, parent.into(), 1);
+        });
+        player
+            .render()
+            .expect("an empty filtered child must not cause a cache size error");
+        player.mutate_with_update_context(|context| {
+            let parent = context
+                .stage
+                .child_by_depth(1)
+                .unwrap()
+                .as_container()
+                .unwrap();
+            let sibling = parent.child_by_depth(1).unwrap();
+            let empty = parent.child_by_depth(2).unwrap().as_movie_clip().unwrap();
+            let matrix = Matrix::IDENTITY;
+            let bounds = |object: DisplayObject<'_>| {
+                object.render_bounds_with_transform(&matrix, true, &matrix)
+            };
+            assert_eq!(bounds(empty.into()), Rectangle::INVALID);
+            assert_eq!(bounds(parent.into()), bounds(sibling));
+
+            let child = EditText::new(context, context.stage.movie(), 0.0, 0.0, 32.0, 16.0);
+            empty.replace_at_depth(context, child.into(), 1);
+            let filtered = bounds(empty.into());
+            assert!(filtered.x_min < bounds(child.into()).x_min);
+            assert!(filtered.x_max > bounds(child.into()).x_max);
+            assert_eq!(bounds(parent.into()), filtered);
+        });
+        player.render().unwrap();
+    }
+
+    #[test]
     fn bitmap_cache_large_required_surface_is_admitted_by_renderer_not_silently_skipped() {
         let mut renderer = renderer(false);
         let mut cache = BitmapCache::default();

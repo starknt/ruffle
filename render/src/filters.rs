@@ -87,6 +87,11 @@ impl Filter {
     }
 
     pub fn calculate_dest_rect(&self, source_rect: Rectangle<Twips>) -> Rectangle<Twips> {
+        // An empty display subtree has sentinel coordinates. Expanding those
+        // would give its parent a drawable rectangle millions of pixels away.
+        if !source_rect.is_valid() {
+            return source_rect;
+        }
         match self {
             Filter::BlurFilter(filter) => filter.calculate_dest_rect(source_rect),
             Filter::GlowFilter(filter) => filter.calculate_dest_rect(source_rect),
