@@ -1118,7 +1118,7 @@ fn parse_mon(item: &WStr) -> Option<usize> {
     MONTHS.iter().position(|&x| x == item)
 }
 
-/// Parses HH:MM:SS. The output is always (hours, minutes, seconds), or None if format was invalid.
+/// Parses HH:MM or HH:MM:SS, defaulting omitted seconds to zero.
 fn parse_hms(item: &WStr) -> Option<(u32, u32, u32)> {
     let mut iter = item.split(b':');
     let hours = iter.next()?;
@@ -1129,10 +1129,11 @@ fn parse_hms(item: &WStr) -> Option<(u32, u32, u32)> {
     if minutes.len() != 2 {
         return None;
     }
-    let seconds = iter.next()?;
-    if seconds.len() != 2 {
-        return None;
-    }
+    let seconds = match iter.next() {
+        None => 0,
+        Some(value) if value.len() == 2 => value.parse::<u32>().ok()?,
+        Some(_) => return None,
+    };
     if iter.next().is_some() {
         // the iterator should have been empty
         return None;
@@ -1140,7 +1141,7 @@ fn parse_hms(item: &WStr) -> Option<(u32, u32, u32)> {
     Some((
         hours.parse::<u32>().ok()?,
         minutes.parse::<u32>().ok()?,
-        seconds.parse::<u32>().ok()?,
+        seconds,
     ))
 }
 
@@ -1171,8 +1172,6 @@ pub fn parse_full_date<'gc>(
             final_time.month = Some(Some(month as f64));
             final_time.day = Some(Some(day as f64));
         } else if let Some((hours, minutes, seconds)) = parse_hms(item) {
-            // Parse HH:MM:SS
-
             if final_time.hour.is_some()
                 || final_time.minute.is_some()
                 || final_time.second.is_some()

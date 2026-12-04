@@ -1,0 +1,8 @@
+constructor: true
+parse: true
+minutes: true
+midnight: true
+seconds: true
+bad minutes: true
+extra field: true
+two times: true
