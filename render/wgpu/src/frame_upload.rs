@@ -451,6 +451,10 @@ impl FrameUploadArena {
             offset,
             allocation.size,
         );
+        ruffle_render::profile::work(|work| {
+            work.staged_buffer_writes += 1;
+            work.staged_buffer_bytes += allocation.size;
+        });
         Ok(view)
     }
     /// Upload tightly packed rows without retaining a full-image staging buffer.

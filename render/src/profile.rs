@@ -83,6 +83,9 @@ work_counters!(
     offscreen_pixels,
     pass_pixels,
     copy_bytes,
+    // Host staging writes encoded as buffer-to-buffer copies, including uniforms and vertices.
+    staged_buffer_writes,
+    staged_buffer_bytes,
     pipeline_changes,
     material_binds,
     bitmap_batch_runs,

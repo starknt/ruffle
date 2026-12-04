@@ -431,6 +431,8 @@ fn renderer_initialization_obeys_the_shared_device_budget() {
 #[ignore = "requires a Vulkan adapter"]
 fn staging_copy_is_charged_and_preserves_uploaded_bytes() {
     let device = device(8192);
+    let metrics = ruffle_render::profile::RenderMetrics::default();
+    let _scope = ruffle_render::profile::enter(Some(&metrics));
     let buffer = device
         .create_buffer(&wgpu::BufferDescriptor {
             label: None,
@@ -441,9 +443,18 @@ fn staging_copy_is_charged_and_preserves_uploaded_bytes() {
         .unwrap();
     let mut encoder = device.create_command_encoder(&Default::default()).unwrap();
     let mut belt = StagingBelt::new(device.clone(), 64);
+    assert!(
+        belt.write_buffer(&mut encoder, &buffer, 4, wgpu::BufferSize::new(16).unwrap())
+            .is_err()
+    );
     belt.write_buffer(&mut encoder, &buffer, 0, wgpu::BufferSize::new(16).unwrap())
         .unwrap()
         .copy_from_slice(&[42; 16]);
+    let work = metrics.snapshot().work;
+    assert_eq!(
+        (work.staged_buffer_writes, work.staged_buffer_bytes),
+        (1, 16)
+    );
     assert_eq!(
         device.runtime().stats().kind_bytes[ResourceKind::StagingBuffer as usize],
         64
