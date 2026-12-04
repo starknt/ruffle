@@ -36,3 +36,24 @@ buffers available for immediate reuse after each such reclamation.
 The ignored real-device test
 `retired_vulkan_pool_can_be_reclaimed_and_reused_while_another_encoder_is_active`
 exercises submissions, reuse, cancellation and destruction under Vulkan validation.
+
+## Vulkan buffer and texture bind failures
+
+When Vulkan rejects a memory bind, the device destroys the unbound buffer or
+image and returns its suballocation to `gpu-allocator`. Texture byte accounting
+starts after a successful bind. This lets the caller retry on the same device
+with the previous live allocation totals intact.
+
+The native regression makes both bind calls return out-of-device-memory on a
+private device, then restores normal binding and checks a successful create
+and destroy. On the RTX 5060 Laptop (620.70.06), the original path retained
+8,192 buffer bytes and 1,024 texture bytes after the failures. The corrected
+path restored the original live allocation and object counts after each
+failure and after the retry. From the Ruffle checkout, the test runs with
+
+```sh
+VK_DRIVER_FILES=/usr/share/vulkan/icd.d/nvidia_icd.json \
+  cargo test --manifest-path render/wgpu/vendor/wgpu-hal/Cargo.toml --locked \
+    --features vulkan,wgpu-types/counters --lib \
+    failed_memory_binds_release_allocations_and_leave_counters_balanced -- --ignored
+```

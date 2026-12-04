@@ -25,6 +25,8 @@ Otherwise, we manage a pool of `VkFence` objects behind each `hal::Fence`.
 !*/
 
 mod adapter;
+#[cfg(test)]
+mod allocation_tests;
 mod command;
 pub mod conv;
 mod descriptor;

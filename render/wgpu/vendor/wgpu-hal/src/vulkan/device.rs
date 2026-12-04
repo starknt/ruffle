@@ -284,6 +284,17 @@ impl MemoryProperties {
 }
 
 impl super::Device {
+    fn free_managed_allocation(
+        &self,
+        allocation: gpu_allocator::vulkan::Allocation,
+        resource: &str,
+    ) {
+        let result = self.mem_allocator.lock().free(allocation);
+        if let Err(err) = result {
+            log::warn!("Failed to free {resource} allocation: {err}");
+        }
+    }
+
     /// # Safety
     ///
     /// - `vk_image` must be created respecting `desc`
@@ -1046,15 +1057,15 @@ impl crate::Device for super::Device {
                 unsafe { self.shared.raw.destroy_buffer(raw, None) };
             })?;
 
-        unsafe {
+        if let Err(err) = unsafe {
             self.shared
                 .raw
                 .bind_buffer_memory(raw, allocation.memory(), allocation.offset())
-        }
-        .map_err(super::map_host_device_oom_and_ioca_err)
-        .inspect_err(|_| {
+        } {
             unsafe { self.shared.raw.destroy_buffer(raw, None) };
-        })?;
+            self.free_managed_allocation(allocation, "buffer");
+            return Err(super::map_host_device_oom_and_ioca_err(err));
+        }
 
         if let Some(label) = desc.label {
             unsafe { self.shared.set_object_name(raw, label) };
@@ -1078,10 +1089,7 @@ impl crate::Device for super::Device {
                 self.counters.buffer_memory.sub(allocation.size() as isize);
                 match allocation {
                     super::BufferMemoryBacking::Managed(allocation) => {
-                        let result = self.mem_allocator.lock().free(allocation);
-                        if let Err(err) = result {
-                            log::warn!("Failed to free buffer allocation: {err}");
-                        }
+                        self.free_managed_allocation(allocation, "buffer");
                     }
                     super::BufferMemoryBacking::VulkanMemory { memory, .. } => unsafe {
                         self.shared.raw.free_memory(memory, None);
@@ -1207,17 +1215,17 @@ impl crate::Device for super::Device {
                 unsafe { self.shared.raw.destroy_image(image.raw, None) };
             })?;
 
-        self.counters.texture_memory.add(allocation.size() as isize);
-
-        unsafe {
+        if let Err(err) = unsafe {
             self.shared
                 .raw
                 .bind_image_memory(image.raw, allocation.memory(), allocation.offset())
-        }
-        .map_err(super::map_host_device_oom_err)
-        .inspect_err(|_| {
+        } {
             unsafe { self.shared.raw.destroy_image(image.raw, None) };
-        })?;
+            self.free_managed_allocation(allocation, "texture");
+            return Err(super::map_host_device_oom_err(err));
+        }
+
+        self.counters.texture_memory.add(allocation.size() as isize);
 
         Ok(unsafe {
             self.texture_from_raw(
@@ -1237,10 +1245,7 @@ impl crate::Device for super::Device {
         match texture.memory {
             super::TextureMemory::Allocation(allocation) => {
                 self.counters.texture_memory.sub(allocation.size() as isize);
-                let result = self.mem_allocator.lock().free(allocation);
-                if let Err(err) = result {
-                    log::warn!("Failed to free texture allocation: {err}");
-                }
+                self.free_managed_allocation(allocation, "texture");
             }
             super::TextureMemory::Dedicated(memory) => unsafe {
                 self.shared.raw.free_memory(memory, None);
