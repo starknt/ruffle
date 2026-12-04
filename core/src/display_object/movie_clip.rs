@@ -6,6 +6,8 @@ mod construction_cache_tests;
 mod import_ownership_tests;
 #[cfg(test)]
 mod mouse_pick_tests;
+#[cfg(test)]
+mod preload_tests;
 use crate::avm1::ActivationIdentifier as Avm1ActivationIdentifier;
 use crate::avm1::Avm1;
 use crate::avm1::ExecutionReason as Avm1ExecutionReason;
@@ -635,6 +637,8 @@ impl<'gc> MovieClip<'gc> {
 
         let continue_parent = sub_preload_done && !chunk_limit.is_deferred();
         let tag_callback = |reader: &mut SwfStream<'_>, tag_code| {
+            #[cfg(test)]
+            preload_tests::before_tag(tag_code, chunk_limit);
             chunk_limit.start_tag();
             let tag_len = reader.get_ref().len();
             match tag_code {
@@ -4416,11 +4420,11 @@ impl<'gc, 'a> MovieClipShared<'gc> {
 
         if movie_clip.preload(context, chunk_limit) {
             self.preload_progress.cur_preload_symbol.set(None);
-
-            Ok(ControlFlow::Continue)
-        } else {
-            Ok(ControlFlow::Exit)
+            if !chunk_limit.is_deferred() {
+                return Ok(ControlFlow::Continue);
+            }
         }
+        Ok(ControlFlow::Exit)
     }
 
     #[inline]

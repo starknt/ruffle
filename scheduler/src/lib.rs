@@ -82,8 +82,8 @@ impl FrameBudget {
         })
     }
 
-    /// The equality case is a single minimum unit, for an owner that has
-    /// asked for service in two previous display periods without getting it.
+    /// After two periods without service, allow one cooperative unit. Preload
+    /// checks its deadline between SWF tags and can share a short slice across them.
     pub fn grant(&self, work: Work, now: Instant, quota: Duration) -> Option<Grant> {
         self.grant_with_minimum(work, now, quota, Duration::ZERO)
     }
@@ -117,13 +117,18 @@ impl FrameBudget {
         } else {
             available
         };
-        let time = remaining.min(available);
+        let mut time = remaining.min(available);
         if time.is_zero() {
             let since = *usage.waiting_since.get_or_insert(self.epoch);
             if usage.units != 0 || self.epoch.saturating_sub(since) < 2 {
                 usage.denied = usage.denied.saturating_add(1);
                 cell.set(usage);
                 return None;
+            }
+            if work == Work::Preload {
+                time = remaining
+                    .min(self.period / 64)
+                    .min(Duration::from_micros(250));
             }
         }
         cell.set(usage);

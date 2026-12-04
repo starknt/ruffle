@@ -47,16 +47,52 @@ fn a_starved_class_receives_just_one_cooperative_unit() {
         let budget = scheduler.begin_wake(start + n * period);
         assert!(
             budget
-                .grant(Work::Preload, budget.display_deadline(), period)
+                .grant(Work::Executor, budget.display_deadline(), period)
                 .is_none()
         );
     }
     let budget = scheduler.begin_wake(start + 2 * period);
     let now = budget.display_deadline();
-    let grant = budget.grant(Work::Preload, now, period).unwrap();
+    let grant = budget.grant(Work::Executor, now, period).unwrap();
     assert_eq!(grant.deadline(), now);
     grant.finish(now + Duration::from_micros(30));
-    assert!(budget.grant(Work::Preload, now, period).is_none());
+    assert!(budget.grant(Work::Executor, now, period).is_none());
+}
+
+#[test]
+fn a_starved_preload_can_parse_more_than_one_tag_in_a_bounded_slice() {
+    let start = Instant::now();
+    for (period, quota, expected) in [(32_000, 2_000, 250), (8_000, 1_000, 125), (16_000, 80, 80)] {
+        let period = Duration::from_micros(period);
+        let quota = Duration::from_micros(quota);
+        let mut clock = FrameScheduler::new(period);
+        for i in 0..2 {
+            let budget = clock.begin_wake(start + i * period);
+            assert!(
+                budget
+                    .grant(Work::Preload, budget.work_deadline(), quota)
+                    .is_none()
+            );
+        }
+        let budget = clock.begin_wake(start + 2 * period);
+        let now = budget.work_deadline();
+        let slice = budget.grant(Work::Preload, now, quota).unwrap();
+        let end = now + Duration::from_micros(expected);
+        assert_eq!(
+            slice.deadline(),
+            end,
+            "starved preload only got a single tag"
+        );
+        slice.finish(end);
+        assert_eq!(budget.usage(Work::Preload).overruns, 0);
+        assert!(budget.grant(Work::Preload, end, quota).is_none());
+        let next = clock.begin_wake(budget.display_deadline());
+        assert!(
+            next.grant(Work::Preload, next.work_deadline(), quota)
+                .is_none()
+        );
+        assert!(budget.grant(Work::Preload, now, quota).is_none());
+    }
 }
 
 #[test]
