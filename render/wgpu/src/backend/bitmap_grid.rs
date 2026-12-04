@@ -99,7 +99,7 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&bitmap.view),
+                    resource: wgpu::BindingResource::TextureView(bitmap.view()?),
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,

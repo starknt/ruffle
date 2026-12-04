@@ -133,7 +133,7 @@ impl WgpuContext3D {
                 repeating_nearest: Default::default(),
                 clamped_linear: Default::default(),
                 clamped_nearest: Default::default(),
-                view: dummy_texture.create_view(&Default::default())?,
+                view: dummy_texture.create_view(&Default::default())?.into(),
                 texture: dummy_texture,
                 access: Default::default(),
                 _lifetime: None,
@@ -748,10 +748,12 @@ impl Context3D for WgpuContext3D {
                 self.current_texture_resolve_view = self.back_buffer_resolve_texture_view.clone();
 
                 // Stage rendering samples the single-sampled resolve texture for MSAA.
-                let make_handle = |texture, view| -> Result<_, crate::gpu_runtime::RenderFailure> {
+                let make_handle = |texture,
+                                   view: crate::gpu_resources::TextureView|
+                 -> Result<_, crate::gpu_runtime::RenderFailure> {
                     Ok(BitmapHandle(Arc::new(Texture {
                         _allocation: Default::default(),
-                        view,
+                        view: view.into(),
                         texture,
                         batch_source: Default::default(),
                         repeating_linear: Default::default(),

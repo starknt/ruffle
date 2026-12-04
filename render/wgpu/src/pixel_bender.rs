@@ -565,7 +565,7 @@ pub(super) fn run_pixelbender_shader_impl(
                             Ok::<_, crate::gpu_runtime::RenderFailure>(BitmapHandle(Arc::new(
                                 Texture {
                                     _allocation: Default::default(),
-                                    view: fresh_texture.create_view(&Default::default())?,
+                                    view: fresh_texture.create_view(&Default::default())?.into(),
                                     texture: fresh_texture,
                                     batch_source: Default::default(),
                                     repeating_linear: Default::default(),

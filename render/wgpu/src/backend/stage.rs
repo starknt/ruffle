@@ -534,7 +534,7 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
                 b: f64::from(entry.clear.b) / 255.0,
                 a: f64::from(entry.clear.a) / 255.0,
             };
-            let destination = (!partial
+            let destination = if !partial
                 && self.descriptors.filter_cache_writeback
                     == crate::descriptors::FilterCacheWriteback::FilterOutput
                 && texture.texture.format() == wgpu::TextureFormat::Rgba8Unorm
@@ -542,8 +542,15 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
                 && texture
                     .texture
                     .usage()
-                    .contains(wgpu::TextureUsages::RENDER_ATTACHMENT))
-            .then(|| FilterSource::for_entire_texture(&texture.texture, &texture.view));
+                    .contains(wgpu::TextureUsages::RENDER_ATTACHMENT)
+            {
+                Some(FilterSource::for_entire_texture(
+                    &texture.texture,
+                    texture.view()?,
+                ))
+            } else {
+                None
+            };
             // A standalone glow or shadow still samples the unfiltered image in its final pass.
             let separate_source = destination.is_some()
                 && matches!(
@@ -553,7 +560,7 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
             let mode = if partial || separate_source {
                 RenderTargetMode::FreshWithColor(color)
             } else {
-                RenderTargetMode::ExistingWithView(texture.view.clone(), color)
+                RenderTargetMode::ExistingWithView(texture.view()?.clone(), color)
             };
             let mut scope = self
                 .profiler
@@ -647,7 +654,7 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
                     run_copy_pipeline(
                         &self.descriptors,
                         destination.format(),
-                        &texture.view,
+                        texture.view()?,
                         target.color_view(),
                         source.sample_count(),
                         &mut copy,

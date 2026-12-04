@@ -4982,9 +4982,10 @@ fn detached_stage3d_frame_keeps_pixels_when_the_independent_encoder_reuses_its_t
         .unwrap();
     let buffer = context.back_buffer_handle().unwrap();
     let write = |color| {
-        let view = &crate::as_texture(&buffer, &descriptors.device)
+        let view = crate::as_texture(&buffer, &descriptors.device)
             .unwrap()
-            .view;
+            .view()
+            .unwrap();
         let mut encoder = descriptors
             .device
             .create_command_encoder(&Default::default())
@@ -6225,6 +6226,73 @@ fn bitmap_lease_budget_preserves_separate_owners_and_global_recency() {
         assert!(newest.bitmap().is_some());
         drop(newest);
         assert_eq!(scheduler.bytes(ReclaimClass::Cache), 0);
+    }
+}
+
+#[test]
+#[ignore = "requires a Vulkan adapter"]
+fn bitmap_cache_copy_creates_a_view_only_for_the_sampled_image() {
+    use crate::{bitmap_cache::CacheImage, gpu_runtime::ResourceKind};
+    use ruffle_render::bitmap::{BitmapHandle, PixelRegion, PixelSnapping};
+
+    let descriptors = gpu();
+    let device = &descriptors.device;
+    let mut renderer = WgpuRenderBackend::with_options(
+        descriptors.clone(),
+        TextureTarget::new(device, (4, 4)).unwrap(),
+        false,
+    )
+    .unwrap();
+    let source = CacheImage::new(4, 4, device, &Default::default()).unwrap();
+    let sampled = CacheImage::new(4, 4, device, &Default::default()).unwrap();
+    let view_count = |image: &CacheImage| {
+        descriptors
+            .runtime
+            .resources()
+            .iter()
+            .filter(|resource| {
+                resource.owner == image.owner && resource.kind == ResourceKind::TextureView
+            })
+            .count()
+    };
+    let src = &source.resolve(device).unwrap().texture;
+    let dst = &sampled.resolve(device).unwrap().texture;
+    let pixel = [32, 128, 224, 255];
+    descriptors
+        .queue
+        .write_texture(
+            src.as_image_copy(),
+            &pixel.repeat(16),
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(16),
+                rows_per_image: None,
+            },
+            src.size(),
+        )
+        .unwrap();
+    let mut copy = device.create_command_encoder(&Default::default()).unwrap();
+    copy.copy_texture_to_texture(src.as_image_copy(), dst.as_image_copy(), src.size());
+    descriptors.queue.submit([copy.finish().unwrap()]).unwrap();
+    assert_eq!(
+        (view_count(&source), view_count(&sampled)),
+        (0, 0),
+        "copy-only images created a view"
+    );
+
+    for smooth in [false, true] {
+        let mut stage = CommandList::new();
+        stage.render_bitmap(
+            BitmapHandle(sampled.clone()),
+            Default::default(),
+            smooth,
+            PixelSnapping::Never,
+            PixelRegion::for_whole_size(4, 4),
+        );
+        renderer.submit_frame(Color::BLACK, stage, vec![]).unwrap();
+        let image = renderer.capture_frame().unwrap().unwrap();
+        assert_eq!(image.get_pixel(2, 2).0, pixel);
+        assert_eq!((view_count(&source), view_count(&sampled)), (0, 1));
     }
 }
 

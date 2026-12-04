@@ -242,7 +242,7 @@ impl DisplacementMapFilter {
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&map_texture.view),
+                    resource: wgpu::BindingResource::TextureView(map_texture.view()?),
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,

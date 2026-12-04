@@ -108,7 +108,7 @@ impl CacheImage {
                 _allocation: ruffle_render::profile::GpuBitmap::new(
                     u64::from(self.width) * u64::from(self.height) * 4,
                 ),
-                view: texture.create_view(&Default::default())?,
+                view: Default::default(),
                 texture,
                 batch_source: Default::default(),
                 repeating_linear: Default::default(),

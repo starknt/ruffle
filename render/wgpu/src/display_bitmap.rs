@@ -86,7 +86,7 @@ impl DisplaySample {
                     u64::from(texture.width()) * u64::from(texture.height()) * 4,
                 ),
                 texture,
-                view,
+                view: view.into(),
                 batch_source: Default::default(),
                 repeating_linear: Default::default(),
                 repeating_nearest: Default::default(),

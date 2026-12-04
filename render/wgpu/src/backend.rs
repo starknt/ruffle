@@ -1556,7 +1556,7 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
 
         let input = FilterSource {
             texture: &source_texture.texture,
-            view: &source_texture.view,
+            view: source_texture.view()?,
             point: source_point,
             size: source_size,
         };
@@ -1833,7 +1833,7 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
                             * u64::from(texture.height())
                             * u64::from(texture.format().block_copy_size(None).unwrap_or(4)),
                     ),
-                    view: texture.create_view(&Default::default())?,
+                    view: texture.create_view(&Default::default())?.into(),
                     texture,
                     batch_source: Default::default(),
                     repeating_linear: Default::default(),
@@ -1910,7 +1910,7 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
             None,
             1,
             // When running a standalone shader, we always process the entire image
-            &FilterSource::for_entire_texture(&target_texture.texture, &target_texture.view),
+            &FilterSource::for_entire_texture(&target_texture.texture, target_texture.view()?),
         )?;
 
         self.finish_bitmap_write(&target_handle)?;
@@ -2014,7 +2014,7 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
                     * u64::from(texture.height())
                     * u64::from(texture.format().block_copy_size(None).unwrap_or(4)),
             ),
-            view: texture.create_view(&Default::default())?,
+            view: texture.create_view(&Default::default())?.into(),
             texture,
             batch_source: Default::default(),
             repeating_linear: Default::default(),

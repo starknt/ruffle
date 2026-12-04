@@ -452,10 +452,11 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
                 &self.descriptors.bitmap_samplers,
             )?;
 
+            let view = texture.view()?;
             let command_builder = |draw_offsets| DrawCommand::RenderTexture {
                 _texture: Some(PoolOrArcTexture::Manual((
                     texture.texture.clone(),
-                    texture.view.clone(),
+                    view.clone(),
                 ))),
                 binds: binds.bind_group.clone(),
                 batch_sampler: (texture.texture.mip_level_count() == 1).then(|| {
@@ -538,6 +539,7 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
                 bitmap.clone(),
                 &self.descriptors.bitmap_samplers,
             )?;
+            let view = texture.view()?;
             self.add_to_current(
                 &transform,
                 &mut None,
@@ -545,7 +547,7 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
                 |draw_offsets| DrawCommand::RenderTexture {
                     _texture: Some(PoolOrArcTexture::Manual((
                         texture.texture.clone(),
-                        texture.view.clone(),
+                        view.clone(),
                     ))),
                     draw_offsets,
                     blend_mode: TrivialBlend::Normal,
@@ -807,21 +809,26 @@ impl WgpuCommandHandler<'_, '_> {
                 let y = matrix.ty.to_pixels();
                 let width = texture.texture.width();
                 let height = texture.texture.height();
-                (x >= f64::from(region.x)
+                if x >= f64::from(region.x)
                     && y >= f64::from(region.y)
                     && x + f64::from(width) <= f64::from(region.x + region.width)
-                    && y + f64::from(height) <= f64::from(region.y + region.height))
-                .then(|| {
-                    (
-                        PoolOrArcTexture::Manual((texture.texture.clone(), texture.view.clone())),
+                    && y + f64::from(height) <= f64::from(region.y + region.height)
+                {
+                    Some((
+                        PoolOrArcTexture::Manual((
+                            texture.texture.clone(),
+                            texture.view()?.clone(),
+                        )),
                         RenderRect {
                             x: x as u32,
                             y: y as u32,
                             width,
                             height,
                         },
-                    )
-                })
+                    ))
+                } else {
+                    None
+                }
             } else {
                 None
             };
@@ -1071,7 +1078,7 @@ impl WgpuCommandHandler<'_, '_> {
                 ],
             });
         Ok(Some((
-            PoolOrArcTexture::Manual((texture.texture.clone(), texture.view.clone())),
+            PoolOrArcTexture::Manual((texture.texture.clone(), texture.view()?.clone())),
             vertices,
         )))
     }

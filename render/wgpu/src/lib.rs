@@ -452,7 +452,7 @@ pub struct Texture {
     batch_source: crate::bitmap_batch::Source,
     pub(crate) _allocation: ruffle_render::profile::GpuBitmap,
     pub(crate) texture: crate::gpu_resources::Texture,
-    view: crate::gpu_resources::TextureView,
+    view: once_cell::sync::OnceCell<crate::gpu_resources::TextureView>,
     repeating_linear: OnceLock<BitmapBinds>,
     repeating_nearest: OnceLock<BitmapBinds>,
     clamped_linear: OnceLock<BitmapBinds>,
@@ -463,6 +463,13 @@ pub struct Texture {
 }
 
 impl Texture {
+    /// A cache bitmap can receive GPU copies without ever being sampled or attached.
+    /// Keep explicitly supplied views, including Stage3D's resolve view.
+    fn view(&self) -> Result<&gpu_resources::TextureView, gpu_runtime::RenderFailure> {
+        self.view
+            .get_or_try_init(|| self.texture.create_view(&Default::default()))
+    }
+
     pub fn bind_group(
         &self,
         repeating: bool,
@@ -483,7 +490,7 @@ impl Texture {
                 device,
                 layout,
                 samplers.get_sampler(repeating, smoothed),
-                self.view.clone(),
+                self.view()?.clone(),
                 create_debug_label!("Bitmap {:?} bind group (smoothed: {})", handle.0, smoothed),
             )
         })
