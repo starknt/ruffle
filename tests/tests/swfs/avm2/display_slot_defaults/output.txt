@@ -1,0 +1,6 @@
+Infinity Infinity
+-Infinity Infinity
+undefined true
+true true
+true true
+true

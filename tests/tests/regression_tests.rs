@@ -196,6 +196,15 @@ fn trial_for_test(
                 .unwrap()
                 .set_mouse_pick_mask_cache(true);
         }
+        if std::env::var_os("RUFFLE_TEST_PICK_TRANSFORMS").as_deref()
+            == Some(std::ffi::OsStr::new("1"))
+        {
+            runner
+                .player()
+                .lock()
+                .unwrap()
+                .set_pick_transform_cache(true);
+        }
 
         loop {
             match runner.tick()? {

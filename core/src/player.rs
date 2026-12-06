@@ -390,6 +390,15 @@ fn gc_phase_name(phase: gc_arena::arena::CollectionPhase) -> &'static str {
 // Below this many outstanding object allocations the normal small slice suffices.
 const GC_BACKLOG_UNITS: f64 = 8192.0;
 
+/// Work an embedder can admit while waiting for its next wake.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum IdleSweep {
+    /// Spend the slice paying outstanding allocation debt.
+    PayDebt,
+    /// Advance the current sweep even if the mutator has stopped allocating.
+    FinishCycle,
+}
+
 impl ExternalGcPacing {
     fn schedule(
         &mut self,
@@ -467,6 +476,7 @@ pub struct Player {
     /// Whether we're emulating the release or the debug build.
     player_mode: PlayerMode,
     cache_mouse_pick_masks: bool,
+    cache_pick_transforms: bool,
     skip_redundant_place_notifications: bool,
 
     run_state: RunState,
@@ -1455,12 +1465,20 @@ impl Player {
         self.cache_mouse_pick_masks = enabled;
     }
 
+    pub fn set_pick_transform_cache(&mut self, enabled: bool) {
+        self.cache_pick_transforms = enabled;
+    }
+
     pub fn skip_redundant_place_notifications(&self) -> bool {
         self.skip_redundant_place_notifications
     }
 
     pub fn set_sweep_feedback(&mut self, enabled: bool) {
         self.sweep_feedback = enabled;
+    }
+
+    pub fn set_sweep_wakeup(&mut self, enabled: bool) {
+        self.gc_arena.borrow().metrics().set_sweep_wakeup(enabled);
     }
 
     pub fn gc_object_count(&self) -> usize {
@@ -1473,7 +1491,23 @@ impl Player {
         let arena = self.gc_arena.borrow();
         let metrics = arena.metrics();
         let last = metrics.last_completed_cycle();
+        let (retired_method_tables, trimmed_orphan_slots) = arena.mutate(|_, root| {
+            let data = root.data.borrow();
+            (
+                data.avm2.pic_budget.retired_tables(),
+                data.orphan_manager.trimmed_slots(),
+            )
+        });
+        let unload_and_stop = crate::stub::Stub::Avm2Method {
+            class: "flash.display.Loader".into(),
+            method: "unloadAndStop".into(),
+            specifics: None,
+        };
         serde_json::json!({
+            "retiredBitmapObserversProcessTotal": crate::bitmap::bitmap_data::retired_display_observers(),
+            "retiredMethodTables": retired_method_tables,
+            "trimmedOrphanSlots": trimmed_orphan_slots,
+            "unloadAndStopObserved": self.stub_tracker.contains(&unload_and_stop),
             "phase": gc_phase_name(arena.collection_phase()),
             "debt": metrics.allocation_debt(),
             "objects": metrics.total_gc_count(),
@@ -1486,21 +1520,30 @@ impl Player {
                 "number": last.number, "objects": last.objects, "bytes": last.bytes,
                 "allocated": last.allocated, "freed": last.freed, "remembered": last.remembered,
                 "allocatedDuringSweep": last.objects.saturating_sub(last.remembered),
+                "allocatedDuringSweepBytes": last.allocated_during_sweep_bytes,
+                "rememberedBytes": last.bytes - last.allocated_during_sweep_bytes,
+                "sweepWakeupAdjusted": last.sweep_wakeup_adjusted,
             },
         })
     }
 
     /// The host calls this only at a mutator safe point before its existing wait.
-    /// Synchronous checkpoints and pressure cycles retain their normal ownership.
     pub fn pay_idle_sweep(&mut self, budget: &FrameBudget, wake: Instant) {
+        self.advance_idle_sweep(budget, wake, IdleSweep::PayDebt);
+    }
+
+    /// Spend an admitted idle slice on the sweep already in progress.
+    /// Synchronous checkpoints and pressure cycles retain their normal ownership.
+    pub fn advance_idle_sweep(&mut self, budget: &FrameBudget, wake: Instant, mode: IdleSweep) {
         if self.full_gc_requested || self.pressure_gc_pending {
             return;
         }
         let mut arena = self.gc_arena.borrow_mut();
+        if arena.collection_phase() != gc_arena::arena::CollectionPhase::Sweeping {
+            return;
+        }
         let debt = arena.metrics().allocation_debt();
-        if debt <= GC_BACKLOG_UNITS
-            || arena.collection_phase() != gc_arena::arena::CollectionPhase::Sweeping
-        {
+        if mode == IdleSweep::PayDebt && debt <= GC_BACKLOG_UNITS {
             return;
         }
         let start = Instant::now();
@@ -1510,7 +1553,12 @@ impl Player {
         let count = arena.metrics().total_gc_count();
         let deadline = grant.deadline();
         let _phase = ruffle_render::profile::time(ruffle_render::profile::Phase::Gc);
-        if !arena.pay_sweep_debt_until(|| Instant::now() >= deadline) {
+        let expired = || Instant::now() >= deadline;
+        let advanced = match mode {
+            IdleSweep::PayDebt => arena.pay_sweep_debt_until(expired),
+            IdleSweep::FinishCycle => arena.sweep_until(expired),
+        };
+        if !advanced {
             return;
         }
         let end = Instant::now();
@@ -3082,6 +3130,7 @@ impl Player {
                 player_version: this.player_version,
                 player_mode: this.player_mode,
                 cache_mouse_pick_masks: this.cache_mouse_pick_masks,
+                cache_pick_transforms: this.cache_pick_transforms,
                 skip_redundant_place_notifications: this.skip_redundant_place_notifications,
                 root_swf,
                 library,
@@ -3225,11 +3274,16 @@ impl Player {
     }
 
     fn collect_garbage(&mut self) {
+        use gc_arena::arena::CollectionPhase;
+
         let _gc_time = ruffle_render::profile::time(ruffle_render::profile::Phase::Gc);
         #[cfg(feature = "tracy_avm")]
         let _gc_span = tracy_client::Client::running()
             .map(|client| client.span(tracy_client::span_location!("Aola GC collect_debt"), 0));
         let mut arena = self.gc_arena.borrow_mut();
+        let previous_cycle = arena.metrics().last_completed_cycle().number;
+        let watch_clocks = !self.host_playback.wall_classes.is_empty();
+        let was_sweeping = watch_clocks && arena.collection_phase() == CollectionPhase::Sweeping;
         let before = ruffle_render::profile::enabled().then(|| {
             (
                 Instant::now(),
@@ -3243,7 +3297,7 @@ impl Player {
         if std::mem::take(&mut self.full_gc_requested) {
             // An explicit checkpoint must also reclaim objects that stopped being
             // reachable after the current marking pass (even during an emergency).
-            if arena.collection_phase() != gc_arena::arena::CollectionPhase::Sleeping {
+            if arena.collection_phase() != CollectionPhase::Sleeping {
                 arena.finish_cycle();
             }
             arena.finish_cycle();
@@ -3335,6 +3389,24 @@ impl Player {
                     }
                 }
             }
+        }
+        let completed = arena.metrics().last_completed_cycle().number != previous_cycle;
+        // White weak references stop upgrading as soon as sweeping starts.
+        // An explicit collection may start and finish the sweep in this call.
+        let refresh_clocks = watch_clocks
+            && (completed
+                || (!was_sweeping && arena.collection_phase() == CollectionPhase::Sweeping));
+        if completed || refresh_clocks {
+            arena.mutate(|mc, root| {
+                let mut data = root.data.borrow_mut(mc);
+                if completed {
+                    data.library.prune_dropped_movies();
+                    data.avm2.pic_budget.prune_dropped_tables();
+                }
+                if refresh_clocks {
+                    data.timers.refresh_weak_clocks(mc);
+                }
+            });
         }
         self.gc_memory
             .resize(arena.metrics().total_gc_bytes() as u64);
@@ -3495,6 +3567,7 @@ impl Drop for Player {
 /// Player factory, which can be used to configure the aspects of a Ruffle player.
 pub struct PlayerBuilder {
     memory_manager: ruffle_memory::MemoryManager,
+    gc_object_allocator: gc_arena::ObjectAllocator,
     movie: Option<SwfMovieData>,
 
     // Backends
@@ -3552,6 +3625,7 @@ impl PlayerBuilder {
         Self {
             movie: None,
             memory_manager: ruffle_memory::MemoryManager::process().clone(),
+            gc_object_allocator: Default::default(),
 
             audio: None,
             log: None,
@@ -3603,6 +3677,17 @@ impl PlayerBuilder {
 
     pub fn with_memory_manager(mut self, manager: ruffle_memory::MemoryManager) -> Self {
         self.memory_manager = manager;
+        self
+    }
+
+    /// Supply the backing storage for this player's GC objects from creation
+    /// through final release, including objects kept by weak references.
+    #[cfg(feature = "gc_object_allocator")]
+    pub fn with_gc_object_allocator(
+        mut self,
+        allocator: &'static (dyn std::alloc::GlobalAlloc + Sync),
+    ) -> Self {
+        self.gc_object_allocator = gc_arena::ObjectAllocator::custom(allocator);
         self
     }
 
@@ -4045,6 +4130,7 @@ impl PlayerBuilder {
                 player_runtime: self.player_runtime,
                 player_mode: self.player_mode,
                 cache_mouse_pick_masks: false,
+                cache_pick_transforms: false,
                 skip_redundant_place_notifications: std::env::var_os(
                     "RUFFLE_PLACEOBJECT_SAME_VALUE",
                 )
@@ -4066,22 +4152,25 @@ impl PlayerBuilder {
                 debug_ui: Default::default(),
 
                 // GC data
-                gc_arena: Rc::new(RefCell::new(GcArena::new(|gc_context| {
-                    // SWF loading creates large buffers outside the arena. Wake the incremental
-                    // collector sooner instead of waiting for the number of small AVM objects to double.
-                    gc_context.metrics().set_pacing(gc_arena::metrics::Pacing {
-                        sleep_factor: 0.15,
-                        ..Default::default()
-                    });
-                    Self::create_gc_root(
-                        gc_context,
-                        player_version,
-                        self.player_runtime,
-                        self.fullscreen,
-                        self.external_interface_provider,
-                        self.fs_command_provider,
-                    )
-                }))),
+                gc_arena: Rc::new(RefCell::new(GcArena::new_in(
+                    self.gc_object_allocator,
+                    |gc_context| {
+                        // SWF loading creates large buffers outside the arena. Wake the incremental
+                        // collector sooner instead of waiting for the number of small AVM objects to double.
+                        gc_context.metrics().set_pacing(gc_arena::metrics::Pacing {
+                            sleep_factor: 0.15,
+                            ..Default::default()
+                        });
+                        Self::create_gc_root(
+                            gc_context,
+                            player_version,
+                            self.player_runtime,
+                            self.fullscreen,
+                            self.external_interface_provider,
+                            self.fs_command_provider,
+                        )
+                    },
+                ))),
             })
         });
 
@@ -4198,27 +4287,29 @@ fn run_mouse_pick<'gc>(
     context: &mut UpdateContext<'gc>,
     require_button_mode: bool,
 ) -> Option<InteractiveObject<'gc>> {
-    context.stage.iter_render_list().rev().find_map(|level| {
-        level.as_interactive().and_then(|l| {
-            if l.as_displayobject().movie().is_action_script_3() {
-                let pick = l
-                    .mouse_pick_avm2(context, *context.mouse_position, require_button_mode)
-                    .combine_with_parent(context.stage.into());
+    crate::display_object::snapshot::with_pick_transforms(context.cache_pick_transforms, || {
+        context.stage.iter_render_list().rev().find_map(|level| {
+            level.as_interactive().and_then(|l| {
+                if l.as_displayobject().movie().is_action_script_3() {
+                    let pick = l
+                        .mouse_pick_avm2(context, *context.mouse_position, require_button_mode)
+                        .combine_with_parent(context.stage.into());
 
-                if let Avm2MousePick::Hit(target) = pick {
-                    if target == context.stage.into() {
-                        // The caller does not expect the stage to be the target, instead return
-                        // None. We can end up here because the root objects of stages and
-                        // loaders do not accept hit events. (handled by combine_with_parent)
-                        return None;
+                    if let Avm2MousePick::Hit(target) = pick {
+                        if target == context.stage.into() {
+                            // The caller does not expect the stage to be the target, instead return
+                            // None. We can end up here because the root objects of stages and
+                            // loaders do not accept hit events. (handled by combine_with_parent)
+                            return None;
+                        }
+                        Some(target)
+                    } else {
+                        None
                     }
-                    Some(target)
                 } else {
-                    None
+                    l.mouse_pick_avm1(context, *context.mouse_position, require_button_mode)
                 }
-            } else {
-                l.mouse_pick_avm1(context, *context.mouse_position, require_button_mode)
-            }
+            })
         })
     })
 }
@@ -4273,6 +4364,141 @@ mod tests {
     use ruffle_render::error::{RenderFailure, RenderFailureKind};
 
     #[test]
+    fn frame_scripts_survive_marking_and_release_only_unregistered_targets() {
+        use crate::avm2::object::{ScriptObject, ScriptObjectData};
+        use crate::display_object::MovieClip;
+        use gc_arena::{Gc, GcWeak};
+
+        let owner = PlayerBuilder::new().build();
+        let mut player = owner.lock().unwrap();
+        let clip = player.mutate_with_update_context(|ctx| {
+            let mc = ctx.gc();
+            let movie = SwfMovie::new(mc, SwfMovieData::empty(10, None));
+            ctx.dynamic_root
+                .stash::<Rootable![MovieClip<'_>]>(mc, Gc::new(mc, MovieClip::new(movie, mc)))
+        });
+        let mut targets = Vec::new();
+        // Install after marking across the inline, pair, dense and sparse layouts.
+        for frame in [1, 2, 3, 145] {
+            assert!(player.gc_arena.borrow_mut().finish_marking().is_some());
+            let weak = player.mutate_with_update_context(|ctx| {
+                let mc = ctx.gc();
+                let target = ScriptObject(Gc::new(
+                    mc,
+                    ScriptObjectData::new(ctx.avm2.classes().object),
+                ));
+                ctx.dynamic_root.fetch(&clip).register_frame_script(
+                    frame,
+                    Some(target.into()),
+                    ctx,
+                );
+                ctx.dynamic_root
+                    .stash::<Rootable![GcWeak<'_, ScriptObjectData<'_>>]>(
+                        mc,
+                        Gc::new(mc, Gc::downgrade(target.0)),
+                    )
+            });
+            player.gc_arena.borrow_mut().finish_cycle();
+            targets.push(weak);
+            player.enter_arena(|mc, root, _| {
+                assert!(
+                    targets
+                        .iter()
+                        .all(|w| root.dynamic_root.fetch(w).upgrade(mc).is_some())
+                );
+            });
+        }
+        for (removed, frame) in [1, 2, 3, 145].into_iter().enumerate() {
+            player.mutate_with_update_context(|ctx| {
+                ctx.dynamic_root
+                    .fetch(&clip)
+                    .register_frame_script(frame, None, ctx);
+            });
+            player.gc_arena.borrow_mut().finish_cycle();
+            player.enter_arena(|mc, root, _| {
+                for (index, w) in targets.iter().enumerate() {
+                    assert_eq!(
+                        root.dynamic_root.fetch(w).upgrade(mc).is_some(),
+                        index > removed
+                    );
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn writes_to_marked_display_slots_trace_only_the_current_target() {
+        use crate::avm2::Value;
+        use crate::avm2::object::{ScriptObject, ScriptObjectData, StageObject, TObject};
+        use crate::display_object::Graphic;
+        use gc_arena::{Gc, GcWeak};
+
+        let owner = PlayerBuilder::new().build();
+        let mut player = owner.lock().unwrap();
+        let (receiver, id) = player.mutate_with_update_context(|ctx| {
+            let class = ctx.avm2.classes().shape;
+            let shape = Graphic::empty(ctx);
+            let mc = ctx.gc();
+            let receiver = StageObject::for_display_object(mc, shape.into(), class);
+            let id = class
+                .instance_vtable()
+                .slot_table()
+                .iter()
+                .position(|slot| matches!(slot.default_value, Value::Null))
+                .unwrap();
+            (
+                ctx.dynamic_root
+                    .stash::<Rootable![StageObject<'_>]>(mc, Gc::new(mc, receiver)),
+                id,
+            )
+        });
+        // Exercise both the initial allocation and a write to the existing slot array.
+        let mut targets = Vec::new();
+        for _ in 0..2 {
+            assert!(player.gc_arena.borrow_mut().finish_marking().is_some());
+            let weak = player.enter_arena(|mc, root, _| {
+                let target = ScriptObject(Gc::new(
+                    mc,
+                    ScriptObjectData::new(root.avm2.classes().object),
+                ));
+                root.dynamic_root.fetch(&receiver).base().set_slot(
+                    id,
+                    Value::Object(target.into()),
+                    mc,
+                );
+                root.dynamic_root
+                    .stash::<Rootable![GcWeak<'_, ScriptObjectData<'_>>]>(
+                        mc,
+                        Gc::new(mc, Gc::downgrade(target.0)),
+                    )
+            });
+            player
+                .gc_arena
+                .borrow_mut()
+                .finish_marking()
+                .unwrap()
+                .finalize(|fc, root| {
+                    assert!(
+                        !root.data.borrow().dynamic_root.fetch(&weak).is_dead(fc),
+                        "the slot write must mark its new target during the same collection cycle"
+                    );
+                });
+            player.gc_arena.borrow_mut().finish_cycle();
+            targets.push(weak);
+        }
+        // The previous target may have already been marked before the overwrite.
+        player.gc_arena.borrow_mut().finish_cycle();
+        player.enter_arena(|mc, root, _| {
+            assert!(root.dynamic_root.fetch(&targets[0]).upgrade(mc).is_none());
+            let target = root.dynamic_root.fetch(&targets[1]).upgrade(mc).unwrap();
+            assert!(
+                matches!(root.dynamic_root.fetch(&receiver).base().get_slot(id),
+                Value::Object(o) if Gc::ptr_eq(target,o.gc_base()))
+            );
+        });
+    }
+
+    #[test]
     fn sweep_feedback_only_addresses_large_numbers_of_post_cursor_allocations() {
         use gc_arena::metrics::CompletedCycle;
         let mut c = CompletedCycle {
@@ -4300,13 +4526,13 @@ mod tests {
                 gc_arena::Gc::new(mc, 1u64);
             }
         });
-        assert!(!arena.pay_sweep_debt_until(|| false));
+        assert!(!arena.sweep_until(|| false));
         arena.finish_marking().unwrap().start_sweeping();
         let before = arena.metrics().total_gc_count();
-        assert!(!arena.pay_sweep_debt_until(|| true));
+        assert!(!arena.sweep_until(|| true));
         assert_eq!(arena.metrics().total_gc_count(), before);
         let mut checks = 0;
-        assert!(arena.pay_sweep_debt_until(|| {
+        assert!(arena.sweep_until(|| {
             checks += 1;
             checks > 8
         }));
@@ -4315,6 +4541,82 @@ mod tests {
         arena.finish_cycle();
         arena.mutate(|_, root| assert_eq!(**root.as_ref().unwrap(), 17));
         assert_eq!(arena.metrics().total_gc_count(), 1);
+    }
+
+    #[test]
+    fn idle_time_releases_already_marked_garbage_after_allocation_stops() {
+        use crate::avm2::{bytearray::ByteArrayStorage, object::ByteArrayObject};
+        use gc_arena::arena::CollectionPhase;
+        use ruffle_memory::{MemoryKind, MemoryManager};
+        let manager = MemoryManager::new(128 << 20);
+        let session = PlayerBuilder::new()
+            .with_memory_manager(manager.clone())
+            .build();
+        let mut player = session.lock().unwrap();
+        let byte_arrays = || {
+            manager.snapshot().players[0]
+                .active
+                .get(&MemoryKind::ByteArray)
+                .copied()
+                .unwrap_or(0)
+        };
+        player.gc_arena.borrow_mut().finish_cycle();
+        let baseline = byte_arrays();
+        // The few GC headers do not incur debt proportional to their 8 MiB of
+        // native backing. After a burst the movie can stop allocating entirely.
+        player.mutate_with_update_context(|context| {
+            for _ in 0..256 {
+                let storage = ByteArrayStorage::from_vec(context, vec![42; 32 * 1024]);
+                ByteArrayObject::from_storage(context, storage);
+            }
+        });
+        assert_eq!(byte_arrays() - baseline, 8 << 20);
+        let cycle = {
+            let mut arena = player.gc_arena.borrow_mut();
+            arena.finish_marking().unwrap().start_sweeping();
+            assert_eq!(arena.metrics().allocation_debt(), 0.0);
+            assert!(!arena.pay_sweep_debt_until(|| false));
+            arena.metrics().last_completed_cycle().number
+        };
+        let period = Duration::from_millis(16);
+        let start = Instant::now();
+        let mut scheduler = ruffle_scheduler::FrameScheduler::new(period);
+        let before = player.gc_object_count();
+        // No available time must leave the sweep cursor in place.
+        player.advance_idle_sweep(&scheduler.begin_wake(start), start, IdleSweep::FinishCycle);
+        assert_eq!(player.gc_object_count(), before);
+        // The default debt-driven policy still leaves zero-debt work for a later cycle.
+        player.pay_idle_sweep(&scheduler.begin_wake(start), start + period);
+        assert_eq!(player.gc_object_count(), before);
+        for n in 1..=256 {
+            let wake = start + period * n;
+            let budget = scheduler.begin_wake(wake);
+            player.advance_idle_sweep(&budget, wake + period, IdleSweep::FinishCycle);
+            if player.gc_arena.borrow().collection_phase() == CollectionPhase::Sleeping {
+                break;
+            }
+        }
+        assert!(
+            player.gc_object_count() <= before - 256,
+            "idle waits left unreachable objects in an already marked heap"
+        );
+        assert_eq!(byte_arrays(), baseline);
+        let finished = player.gc_arena.borrow().metrics().last_completed_cycle();
+        assert_eq!(finished.number, cycle + 1);
+        let wake = start + period * 257;
+        player.advance_idle_sweep(
+            &scheduler.begin_wake(wake),
+            wake + period,
+            IdleSweep::FinishCycle,
+        );
+        assert_eq!(
+            player.gc_arena.borrow().collection_phase(),
+            CollectionPhase::Sleeping
+        );
+        assert_eq!(
+            player.gc_arena.borrow().metrics().last_completed_cycle(),
+            finished
+        );
     }
 
     #[test]

@@ -65,7 +65,7 @@ pub use events::PlayerEvent;
 pub use indexmap;
 pub use loader::LoadBehavior;
 pub use player::{
-    Player, PlayerBuilder, PlayerMode, PlayerRuntime, PlayerSession, StaticCallstack,
+    IdleSweep, Player, PlayerBuilder, PlayerMode, PlayerRuntime, PlayerSession, StaticCallstack,
 };
 pub use ruffle_common::duration::FloatDuration;
 pub use ruffle_memory as memory;

@@ -53,6 +53,10 @@ pub(super) fn next_transform_stamp() -> u64 {
     next
 }
 
+pub(super) fn transform_clock() -> u64 {
+    TRANSFORM_CLOCK.get()
+}
+
 fn tracks_bounds(object: DisplayObject<'_>) -> bool {
     matches!(
         object,

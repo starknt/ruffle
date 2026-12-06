@@ -1,0 +1,17 @@
+# unloadAndStop currently detaches the child while its Stage listeners and timers still run.
+known_failure = true
+num_frames = 60
+gc_at = [25, 30, 35, 47, 50, 54]
+
+[[compilers]]
+type = "Asc"
+class = "Test"
+scripts = ["Test.as"]
+swf_version = 21
+
+[[compilers]]
+type = "Asc"
+target = "child.swf"
+class = "Child"
+scripts = ["Child.as"]
+swf_version = 21

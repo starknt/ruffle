@@ -1,4 +1,5 @@
 use crate::avm2::object::BitmapDataObject;
+use crate::bitmap::symbol_pixels::{Pixels, SymbolImage};
 use crate::context::RenderContext;
 use crate::display_object::{BoundsMode, DisplayObject, DisplayObjectWeak, TDisplayObject};
 use bitflags::bitflags;
@@ -267,13 +268,9 @@ impl<'gc> BitmapData<'gc> {
         Self(BitmapRawDataWrapper::new(Gc::new(mc, data.into())))
     }
 
-    pub(crate) fn from_symbol(
-        mc: &Mutation<'gc>,
-        symbol: std::rc::Rc<crate::bitmap::symbol_pixels::SymbolImage>,
-    ) -> Self {
+    pub(crate) fn from_symbol(mc: &Mutation<'gc>, symbol: std::rc::Rc<SymbolImage>) -> Self {
         let size = symbol.data.size();
-        let mut raw = BitmapRawData::new_with_pixels(size.width, size.height, true, Vec::new());
-        raw.pixels = crate::bitmap::symbol_pixels::Pixels::symbol(symbol);
+        let raw = BitmapRawData::with_pixels(size.width, size.height, true, Pixels::symbol(symbol));
         Self(BitmapRawDataWrapper::new(Gc::new(mc, raw.into())))
     }
 
@@ -426,12 +423,45 @@ impl<'gc> BitmapData<'gc> {
     }
 }
 
+#[derive(Default)]
+struct BitmapObservers<'gc>(std::cell::RefCell<Vec<DisplayObjectWeak<'gc>>>);
+
+static RETIRED_OBSERVERS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn retired_display_observers() -> u64 {
+    RETIRED_OBSERVERS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+// SAFETY: trace every surviving weak edge. Only already-dropped targets are
+// removed, and tracing never upgrades a bitmap or obtains a new GC pointer.
+unsafe impl<'gc> Collect<'gc> for BitmapObservers<'gc> {
+    fn trace<C: gc_arena::collect::Trace<'gc>>(&self, cc: &mut C) {
+        let mut entries = self.0.borrow_mut();
+        let before = entries.len();
+        entries.retain(|target| {
+            if target.is_dropped() {
+                return false;
+            }
+            cc.trace(target);
+            true
+        });
+        let retired = before - entries.len();
+        if retired != 0 {
+            RETIRED_OBSERVERS.fetch_add(retired as u64, std::sync::atomic::Ordering::Relaxed);
+            let headroom = entries.len().saturating_mul(2);
+            if entries.capacity() >= 32 && entries.capacity() / 2 > headroom {
+                entries.shrink_to(headroom);
+            }
+        }
+    }
+}
+
 #[derive(Collect)]
 #[collect(no_drop)]
 pub struct BitmapRawData<'gc> {
     /// The pixels in the bitmap, stored as a array of pre-multiplied ARGB colour values
     #[collect(require_static)]
-    pixels: crate::bitmap::symbol_pixels::Pixels,
+    pixels: Pixels,
 
     width: u32,
     height: u32,
@@ -462,7 +492,7 @@ pub struct BitmapRawData<'gc> {
     avm2_object: Option<BitmapDataObject<'gc>>,
 
     /// A list of display objects that are backed by this BitmapData
-    display_objects: Vec<DisplayObjectWeak<'gc>>,
+    display_objects: BitmapObservers<'gc>,
 
     #[collect(require_static)]
     validity: BitmapValidity,
@@ -700,7 +730,7 @@ mod wrapper {
                     bitmap_handle: None,
                     handle_exported: false,
                     avm2_object: None,
-                    display_objects: vec![],
+                    display_objects: Default::default(),
                     validity: BitmapValidity::new(0, 0),
                     #[cfg(feature = "egui")]
                     egui_texture: Default::default(),
@@ -728,7 +758,7 @@ mod wrapper {
                 bitmap_handle: None,
                 handle_exported: false,
                 avm2_object: None,
-                display_objects: vec![],
+                display_objects: Default::default(),
                 // We have no GPU texture, so there's no need to mark as dirty
                 validity: BitmapValidity::new(data.width, data.height),
                 #[cfg(feature = "egui")]
@@ -1083,11 +1113,18 @@ mod wrapper {
             self.0
                 .borrow_mut(mc)
                 .display_objects
+                .0
+                .get_mut()
                 .retain(|c| !std::ptr::eq(c.as_ptr(), callback.as_ptr()))
         }
 
         pub fn add_display_object(&self, mc: &Mutation<'gc>, callback: DisplayObjectWeak<'gc>) {
-            self.0.borrow_mut(mc).display_objects.push(callback);
+            self.0
+                .borrow_mut(mc)
+                .display_objects
+                .0
+                .get_mut()
+                .push(callback);
         }
 
         pub fn render(
@@ -1198,6 +1235,8 @@ mod wrapper {
                     || data.validity.failure.is_some()
                     || data
                         .display_objects
+                        .0
+                        .borrow()
                         .iter()
                         .filter_map(|object| object.upgrade(context.gc()))
                         .any(|object| object.is_on_stage(context))
@@ -1246,6 +1285,52 @@ mod wrapper {
             Gc::ptr_eq(self.0, other.0)
         }
     }
+    #[cfg(test)]
+    mod observer_tests {
+        use super::super::BitmapData;
+        use crate::display_object::Bitmap;
+        use crate::tag_utils::{SwfMovie, SwfMovieData};
+        use gc_arena::{Arena, Rootable};
+
+        #[test]
+        fn quiet_bitmap_drops_dead_display_observers_and_releases_their_gc_blocks() {
+            let mut arena =
+                Arena::<Rootable![(BitmapData<'_>, Bitmap<'_>, SwfMovie<'_>)]>::new(|mc| {
+                    let movie = SwfMovie::new(mc, SwfMovieData::empty(10, None));
+                    let pixels = BitmapData::new(mc, 2, 2, true, 0xff123456);
+                    let held = Bitmap::new_with_bitmap_data(mc, 0, pixels, false, movie);
+                    (pixels, held, movie)
+                });
+            arena.finish_cycle();
+            let baseline = arena.metrics().total_gc_count();
+            for _ in 0..2 {
+                arena.mutate(|mc, (pixels, _, movie)| {
+                    for id in 1..=512 {
+                        Bitmap::new_with_bitmap_data(mc, id, *pixels, false, *movie);
+                    }
+                });
+                for _ in 0..3 {
+                    arena.finish_cycle();
+                }
+                assert_eq!(
+                    arena.metrics().total_gc_count(),
+                    baseline,
+                    "quiet bitmap data kept dead display observers' GC allocations"
+                );
+                arena.mutate(|mc, (pixels, held, _)| {
+                    let data = pixels.0.0.borrow();
+                    let observers = data.display_objects.0.borrow();
+                    assert_eq!(observers.len(), 1);
+                    assert!(
+                        observers.capacity() <= 8,
+                        "quiet bitmap kept its peak observer capacity"
+                    );
+                    assert_eq!(observers[0].as_ptr(), held.downgrade().as_ptr());
+                    assert!(observers[0].upgrade(mc).is_some());
+                });
+            }
+        }
+    }
 }
 
 pub use wrapper::BitmapRawDataWrapper;
@@ -1265,25 +1350,12 @@ impl std::fmt::Debug for BitmapRawData<'_> {
 
 impl<'gc> BitmapRawData<'gc> {
     pub fn new(width: u32, height: u32, transparency: bool, fill_color: u32) -> Self {
-        Self {
-            pixels: crate::bitmap::symbol_pixels::Pixels::solid(
-                width as usize * height as usize,
-                Color::bgra_u32(fill_color).to_premultiplied_alpha(transparency),
-                ruffle_memory::MemoryScope::current(),
-            ),
-            width,
-            height,
-            transparency,
-            disposed: false,
-            loader_request: None,
-            bitmap_handle: None,
-            handle_exported: false,
-            avm2_object: None,
-            display_objects: vec![],
-            validity: BitmapValidity::new(width, height),
-            #[cfg(feature = "egui")]
-            egui_texture: Default::default(),
-        }
+        let pixels = Pixels::solid(
+            width as usize * height as usize,
+            Color::bgra_u32(fill_color).to_premultiplied_alpha(transparency),
+            ruffle_memory::MemoryScope::current(),
+        );
+        Self::with_pixels(width, height, transparency, pixels)
     }
 
     pub fn new_with_pixels(
@@ -1292,8 +1364,12 @@ impl<'gc> BitmapRawData<'gc> {
         transparency: bool,
         pixels: Vec<Color>,
     ) -> Self {
+        Self::with_pixels(width, height, transparency, Pixels::owned(pixels))
+    }
+
+    fn with_pixels(width: u32, height: u32, transparency: bool, pixels: Pixels) -> Self {
         Self {
-            pixels: crate::bitmap::symbol_pixels::Pixels::owned(pixels),
+            pixels,
             width,
             height,
             transparency,
@@ -1303,7 +1379,7 @@ impl<'gc> BitmapRawData<'gc> {
             avm2_object: None,
             disposed: false,
             validity: BitmapValidity::new(width, height),
-            display_objects: vec![],
+            display_objects: Default::default(),
             #[cfg(feature = "egui")]
             egui_texture: Default::default(),
         }
@@ -1552,8 +1628,8 @@ impl<'gc> BitmapRawData<'gc> {
         Ok(handle)
     }
 
-    fn inform_display_objects(&self, gc_context: &Mutation<'gc>) {
-        for object in &self.display_objects {
+    fn inform_display_objects(&mut self, gc_context: &Mutation<'gc>) {
+        for object in self.display_objects.0.get_mut().iter() {
             if let Some(object) = object.upgrade(gc_context) {
                 object.invalidate_cached_bitmap();
             }

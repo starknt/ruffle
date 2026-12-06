@@ -227,11 +227,13 @@ impl Surface {
         nearest_layer: LayerRef<'encoder>,
         texture_pool: &'encoder mut TexturePool,
     ) -> Result<CommandTarget, crate::gpu_runtime::RenderFailure> {
-        // A uniform clear has no sample coverage to resolve. The final view can
-        // receive the clear directly when there are no draw commands.
+        // A uniform clear has no sample coverage to resolve. Clear the single-sample
+        // color attachment directly, including when it is checked out from the pool.
         let samples = if commands.is_empty()
-            && matches!(render_target_mode, RenderTargetMode::ExistingWithView(..))
-        {
+            && matches!(
+                render_target_mode,
+                RenderTargetMode::ExistingWithView(..) | RenderTargetMode::FreshWithColor(_)
+            ) {
             1
         } else {
             self.sample_count

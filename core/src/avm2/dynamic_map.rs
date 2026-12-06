@@ -93,6 +93,11 @@ impl<V> DynamicMap<DynamicKey<'_>, V> {
             storage
                 .table
                 .retain(|(key, _)| !matches!(key, DynamicKey::WeakObject(w) if w.is_dropped()));
+            // An empty weak dictionary can outlive all of its keys. Keep the
+            // indices of a partially occupied table stable during enumeration.
+            if storage.table.is_empty() {
+                self.0 = None;
+            }
         }
     }
 }
@@ -312,6 +317,44 @@ mod tests {
 
     use super::{DynamicMap, DynamicMapKey};
     use fnv::FnvBuildHasher;
+
+    #[test]
+    fn empty_weak_dictionary_releases_its_bucket_allocation() {
+        use super::DynamicKey;
+        use crate::avm2::object::ScriptObject;
+        use crate::tag_utils::SwfMovieData;
+        use gc_arena::{DynamicRoot, Gc, Rootable, lock::RefLock};
+
+        let session = crate::PlayerBuilder::new()
+            .with_movie(SwfMovieData::empty(10, None))
+            .build();
+        let mut player = session.lock().unwrap();
+        let table: DynamicRoot<Rootable![RefLock<DynamicMap<DynamicKey<'_>, u32>>]> = player
+            .mutate_with_update_context(|ctx| {
+                let mut map = DynamicMap::new();
+                for value in 0..128 {
+                    let key = ScriptObject::new_object(ctx);
+                    map.insert(DynamicKey::WeakObject(key.downgrade()), value);
+                }
+                assert!(map.0.as_ref().unwrap().table.capacity() >= 128);
+                ctx.dynamic_root
+                    .stash(ctx.gc(), Gc::new(ctx.gc(), RefLock::new(map)))
+            });
+        player.request_full_gc();
+        player.update(|_| {});
+        player.mutate_with_update_context(|ctx| {
+            let table = ctx.dynamic_root.fetch(&table);
+            let mut map = table.borrow_mut(ctx.gc());
+            map.prune_dropped_weak_keys();
+            assert!(map.is_empty());
+            assert!(
+                map.0.is_none(),
+                "the empty weak dictionary kept its hash table"
+            );
+            map.insert(DynamicKey::Uint(1), 7);
+            assert_eq!(map.value_at(map.next(0).unwrap()), Some(&7));
+        });
+    }
 
     #[derive(Eq, PartialEq)]
     struct PanicKey;

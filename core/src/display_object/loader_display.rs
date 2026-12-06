@@ -238,6 +238,10 @@ impl<'gc> TDisplayObjectContainer<'gc> for LoaderDisplay<'gc> {
 pub struct LoaderDisplayWeak<'gc>(GcWeak<'gc, LoaderDisplayData<'gc>>);
 
 impl<'gc> LoaderDisplayWeak<'gc> {
+    pub(super) fn is_dropped(self) -> bool {
+        self.0.is_dropped()
+    }
+
     pub fn upgrade(self, mc: &Mutation<'gc>) -> Option<LoaderDisplay<'gc>> {
         self.0.upgrade(mc).map(LoaderDisplay)
     }

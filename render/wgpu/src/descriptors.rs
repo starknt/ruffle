@@ -42,6 +42,7 @@ pub struct Descriptors {
     pub(crate) compute_filters: bool,
     pub(crate) bitmap_residency_policy: crate::bitmap_residency::ResidencyPolicy,
     pub(crate) filter_cache_writeback: FilterCacheWriteback,
+    pub(crate) draw_filter_output: bool,
     pub backend: Backend,
     pub queue: crate::gpu_resources::Queue,
     pub bitmap_samplers: BitmapSamplers,
@@ -208,6 +209,8 @@ impl Descriptors {
                 profile,
                 std::env::var_os("RUFFLE_FILTER_CACHE_TRANSFER").as_deref(),
             ),
+            draw_filter_output: std::env::var_os("RUFFLE_DRAW_FILTER_OUTPUT").as_deref()
+                == Some("1".as_ref()),
             backend,
             queue,
             bitmap_samplers,

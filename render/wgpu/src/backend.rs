@@ -85,6 +85,7 @@ pub fn create_wgpu_instance(
 pub struct WgpuRenderBackend<T: RenderTarget> {
     pub(crate) descriptors: Arc<Descriptors>,
     budget: crate::idle_pool::Budget,
+    decay_idle_pool: bool,
     target: T,
     stage_frame: Option<T::Frame>,
     pipeline_session: u64,
@@ -100,7 +101,7 @@ pub struct WgpuRenderBackend<T: RenderTarget> {
     filtered_tiles: Option<crate::filtered_tiles::FilteredTiles>,
     retained_bitmaps: Option<Arc<crate::bitmap_cache::RetainedBitmaps>>,
     #[cfg(target_os = "linux")]
-    pool_trim_counts: Option<[u64; 4]>,
+    pool_trim_counts: Option<[u64; 6]>,
     pub(crate) preparation_generation: crate::prepare::PreparationGeneration,
     viewport: ViewportDimensions,
     stage_render_scale_percent: u32,
@@ -394,6 +395,7 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
         descriptors.runtime.check_health()?;
         Ok(Self {
             budget: budget.clone(),
+            decay_idle_pool: std::env::var("RUFFLE_IDLE_POOL_DECAY").as_deref() == Ok("1"),
             packet_key: PacketKey {
                 device: descriptors.runtime.generation(),
                 session: descriptors
@@ -429,7 +431,7 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
             filtered_tiles,
             retained_bitmaps,
             #[cfg(target_os = "linux")]
-            pool_trim_counts: std::env::var_os("RUFFLE_VK_POOL_TRIM").map(|_| [0; 4]),
+            pool_trim_counts: std::env::var_os("RUFFLE_VK_POOL_TRIM").map(|_| [0; 6]),
             preparation_generation: crate::prepare::PreparationGeneration::default(),
             texture_pool: TexturePool::new(budget.clone()),
             offscreen_texture_pool: TexturePool::new(budget),
@@ -690,13 +692,20 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
             if let Some(previous) = &mut self.pool_trim_counts {
                 // Read only atomic counters while the device guard is live.
                 let stats = unsafe { self.descriptors.device.as_hal::<wgpu::hal::api::Vulkan>() }
-                    .and_then(|device| device.command_pool_trim_counts());
+                    .and_then(|device| {
+                        let [resets, freed, replaced, reserved] =
+                            device.command_pool_trim_counts()?;
+                        let [allocated, trimmed] = device.command_pool_buffer_activity()?;
+                        Some([resets, freed, replaced, reserved, allocated, trimmed])
+                    });
                 if let Some(current) = stats {
                     ruffle_render::profile::work(|w| {
                         w.vulkan_pool_release_resets += current[0].saturating_sub(previous[0]);
                         w.vulkan_pool_freed_buffers += current[1].saturating_sub(previous[1]);
                         w.vulkan_pool_replacements += current[2].saturating_sub(previous[2]);
                         w.vulkan_pool_reserved_buffers += current[3].saturating_sub(previous[3]);
+                        w.vulkan_pool_allocated_buffers += current[4].saturating_sub(previous[4]);
+                        w.vulkan_pool_trimmed_buffers += current[5].saturating_sub(previous[5]);
                     });
                     *previous = current;
                 }

@@ -8,7 +8,10 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
+    time::{Duration, Instant},
 };
+const IDLE_SAMPLE_INTERVAL: Duration = Duration::from_secs(15);
+
 #[derive(Clone)]
 pub struct Budget(
     Arc<Mutex<State>>,
@@ -27,6 +30,9 @@ struct State {
     next: u64,
     epoch: u64,
     completed: Arc<AtomicU64>,
+    last_sample: Instant,
+    sampled_through: Option<u64>,
+    cold_through: Option<u64>,
     items: BTreeMap<u64, Item>,
     by_pool: fnv::FnvHashMap<u64, Vec<u64>>,
     idle: [u64; 2],
@@ -55,6 +61,9 @@ impl Budget {
                 next: 0,
                 epoch: 1,
                 completed: Arc::default(),
+                last_sample: Instant::now(),
+                sampled_through: None,
+                cold_through: None,
                 items: Default::default(),
                 by_pool: Default::default(),
                 idle: [0; 2],
@@ -200,15 +209,35 @@ impl Budget {
             }
         }
     }
-    pub fn stats(&self) -> ([u64; 2], [u64; 2], u64) {
-        let s = self
+    pub fn end_frame(&self, now: Option<Instant>) -> ([u64; 2], [u64; 2], u64) {
+        let mut s = self
             .0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        (s.idle, s.peak, s.peak_total)
+        let released = now.and_then(|now| s.take_cold_return(now));
+        let stats = (s.idle, s.peak, s.peak_total);
+        drop(s);
+        // Limit ordinary retirement to one resource per stage frame. Native
+        // destructors and scheduler tickets can themselves acquire other locks.
+        drop(released);
+        stats
     }
 }
 impl State {
+    fn take_cold_return(&mut self, now: Instant) -> Option<Item> {
+        // Each return gets a fresh ID. Two observations establish a full idle
+        // interval without reading a clock on each checkout or return.
+        if now.saturating_duration_since(self.last_sample) >= IDLE_SAMPLE_INTERVAL {
+            self.cold_through = self.sampled_through;
+            self.sampled_through = self.items.last_key_value().map(|(&id, _)| id);
+            self.last_sample = now;
+        }
+        let cutoff = self.cold_through?;
+        let (&id, item) = self.items.first_key_value()?;
+        (id <= cutoff && item.epoch <= self.completed.load(Ordering::Acquire))
+            .then(|| self.remove(id))
+    }
+
     fn remove(&mut self, id: u64) -> Item {
         let i = self.items.remove(&id).unwrap();
         let keys = self.by_pool.get_mut(&i.pool).unwrap();
@@ -256,7 +285,7 @@ mod tests {
         b.put(a, 0, 4, 11u8);
         b.put(a, 0, 3, 12u8);
         assert_eq!(b.take(r, |_: &u8| Some(())), None);
-        assert_eq!(b.stats().0, [7, 0]);
+        assert_eq!(b.end_frame(Some(Instant::now())).0, [7, 0]);
         b.0.lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .epoch += 1;
@@ -267,7 +296,104 @@ mod tests {
             .store(1, Ordering::Release);
         assert!(b.take(a, |_: &u8| Some(())).is_some());
         b.clear_pool(a);
-        assert_eq!(b.stats().0, [0, 0]);
-        assert!(b.stats().2 <= 8);
+        let (idle, _, peak) = b.end_frame(Some(Instant::now()));
+        assert_eq!(idle, [0, 0]);
+        assert!(peak <= 8);
+    }
+
+    #[test]
+    fn cold_returns_decay_in_order_but_reborrowed_targets_stay_available() {
+        let budget = Budget::new(Some(32));
+        let start = Instant::now();
+        let interval = IDLE_SAMPLE_INTERVAL;
+        let cold = budget.key();
+        let hot = budget.key();
+        budget.put(cold, 0, 4, 1u8);
+        budget.put(cold, 0, 4, 2u8);
+        budget.put(hot, 0, 4, 3u8);
+        {
+            let mut state = budget.0.lock().unwrap();
+            state.epoch += 1;
+            state.completed.store(1, Ordering::Release);
+        }
+        assert_eq!(budget.end_frame(Some(start + interval)).0, [12, 0]);
+        let reused = budget.take(hot, |_: &u8| Some(())).unwrap();
+        budget.put(hot, 0, 4, reused);
+        {
+            let mut state = budget.0.lock().unwrap();
+            state.epoch += 1;
+            state.completed.store(2, Ordering::Release);
+        }
+        assert_eq!(budget.end_frame(Some(start + 2 * interval)).0, [8, 0]);
+        assert_eq!(budget.end_frame(Some(start + 2 * interval)).0, [4, 0]);
+        assert_eq!(budget.end_frame(Some(start + 2 * interval)).0, [4, 0]);
+        assert!(budget.take(cold, |_: &u8| Some(())).is_none());
+        assert_eq!(budget.take(hot, |_: &u8| Some(())), Some(3));
+    }
+
+    #[test]
+    fn disabled_stage_decay_preserves_completed_idle_returns() {
+        let budget = Budget::new(Some(32));
+        let pool = budget.key();
+        budget.put(pool, 0, 4, 1u8);
+        budget.put(pool, 0, 4, 2u8);
+        let start = Instant::now();
+        budget
+            .0
+            .lock()
+            .unwrap()
+            .completed
+            .store(1, Ordering::Release);
+        budget.end_frame(Some(start + IDLE_SAMPLE_INTERVAL));
+        assert_eq!(
+            budget.end_frame(Some(start + 2 * IDLE_SAMPLE_INTERVAL)).0,
+            [4, 0]
+        );
+        assert_eq!(budget.end_frame(None).0, [4, 0]);
+        assert_eq!(budget.take(pool, |_: &u8| Some(())), Some(2));
+    }
+
+    #[test]
+    fn cold_returns_wait_for_their_epoch_and_drop_outside_the_pool_lock() {
+        use std::sync::{Weak, atomic::AtomicBool};
+        struct Probe(Weak<Mutex<State>>, Arc<AtomicBool>);
+        impl Drop for Probe {
+            fn drop(&mut self) {
+                if let Some(state) = self.0.upgrade() {
+                    self.1.store(state.try_lock().is_ok(), Ordering::Relaxed);
+                }
+            }
+        }
+        let budget = Budget::new(Some(32));
+        let dropped = Arc::new(AtomicBool::new(false));
+        let pool = budget.key();
+        budget.put(
+            pool,
+            1,
+            8,
+            Probe(Arc::downgrade(&budget.0), dropped.clone()),
+        );
+        let start = Instant::now();
+        budget.0.lock().unwrap().epoch += 1;
+        budget.end_frame(Some(start + IDLE_SAMPLE_INTERVAL));
+        assert_eq!(
+            budget.end_frame(Some(start + 2 * IDLE_SAMPLE_INTERVAL)).0,
+            [0, 8]
+        );
+        assert!(!dropped.load(Ordering::Relaxed));
+        budget
+            .0
+            .lock()
+            .unwrap()
+            .completed
+            .store(1, Ordering::Release);
+        assert_eq!(
+            budget.end_frame(Some(start + 2 * IDLE_SAMPLE_INTERVAL)).0,
+            [0, 0]
+        );
+        assert!(
+            dropped.load(Ordering::Relaxed),
+            "resource should drop with the pool unlocked"
+        );
     }
 }

@@ -242,7 +242,7 @@ impl GraphEncoder {
                 }),
                 PassKind::Blend(mode) => {
                     let input = pass
-                        .reads
+                        .reads(&self.graph.versions)
                         .iter()
                         .find(|r| {
                             r.resource != attachment.resource
@@ -263,7 +263,7 @@ impl GraphEncoder {
                     PlannedOp::Blend(children, self.prepared.blend_mode(mode)?, pass.bounds)
                 }
                 PassKind::AlphaMask => {
-                    let mut input_resources = pass.reads.iter().filter(|r| {
+                    let mut input_resources = pass.reads(&self.graph.versions).iter().filter(|r| {
                         r.resource != attachment.resource
                             && matches!(r.resource, GraphResource::Temporary(_))
                     });

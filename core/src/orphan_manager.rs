@@ -21,10 +21,13 @@ pub(crate) mod worklist;
 pub struct OrphanManager<'gc> {
     orphans: Rc<Vec<DisplayObjectWeak<'gc>>>,
     worklist: Option<Rc<worklist::Worklist<'gc>>>,
+    trimmed_slots: u64,
 }
 
 impl<'gc> OrphanManager<'gc> {
     fn orphans_mut(&mut self) -> &mut Vec<DisplayObjectWeak<'gc>> {
+        // Reentrant walks keep their own Rc. This manager no longer needs the old membership.
+        self.worklist = None;
         Rc::make_mut(&mut self.orphans)
     }
 
@@ -96,7 +99,8 @@ impl<'gc> OrphanManager<'gc> {
             // copy it on every goto when cleanup has no membership changes.
             return;
         }
-        self.orphans_mut().retain(|d| {
+        let orphans = self.orphans_mut();
+        orphans.retain(|d| {
             if let Some(dobj) = valid_orphan(*d, mc) {
                 // All clips that become orphaned (have their parent removed, or start out with no parent)
                 // get added to the orphan list. However, there's a distinction between clips
@@ -123,6 +127,16 @@ impl<'gc> OrphanManager<'gc> {
                 false
             }
         });
+        let capacity = orphans.capacity();
+        let headroom = orphans.len().saturating_mul(2);
+        if capacity >= 64 && capacity / 2 > headroom {
+            orphans.shrink_to(headroom);
+            self.trimmed_slots += (capacity - orphans.capacity()) as u64;
+        }
+    }
+
+    pub(crate) fn trimmed_slots(&self) -> u64 {
+        self.trimmed_slots
     }
 }
 
@@ -131,6 +145,7 @@ impl<'gc> Default for OrphanManager<'gc> {
         Self {
             orphans: Rc::new(Vec::new()),
             worklist: None,
+            trimmed_slots: 0,
         }
     }
 }

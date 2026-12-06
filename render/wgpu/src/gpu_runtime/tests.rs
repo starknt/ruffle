@@ -38,6 +38,50 @@ fn allocation(gpu: &GpuRuntime, bytes: u64) -> ResourceLease {
 }
 
 #[test]
+fn retention_weights_count_shared_storage_without_waiting_for_the_device_ledger() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let gpu = runtime(4096);
+    let texture = allocation(&gpu, 512);
+    let mut views: Vec<_> = (0..32)
+        .map(|_| {
+            gpu.reserve(ResourceKind::TextureView, owner(1), 2)
+                .unwrap()
+                .commit(std::slice::from_ref(&texture))
+                .unwrap()
+        })
+        .collect();
+    let group = |views: &[ResourceLease]| {
+        gpu.reserve(ResourceKind::BindGroup, owner(1), 4)
+            .unwrap()
+            .commit(views)
+            .unwrap()
+    };
+    let small = group(&views[..2]);
+    // An array binding may repeat a view first seen before the inline list grew.
+    views.push(views[0].clone());
+    let wide = group(&views);
+    let ledger = gpu.0.ledger();
+    std::thread::scope(|scope| {
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let (answer_tx, answer_rx) = mpsc::channel();
+        scope.spawn(move || {
+            ready_tx.send(()).unwrap();
+            let sizes = [&texture, &small, &wide].map(ResourceLease::retained_storage_bytes);
+            let _ = answer_tx.send(sizes);
+        });
+        ready_rx.recv().unwrap();
+        let answer = answer_rx.recv_timeout(Duration::from_secs(1));
+        drop(ledger);
+        assert_eq!(
+            answer.expect("retention query waited for the device ledger"),
+            [512, 520, 580]
+        );
+    });
+}
+
+#[test]
 fn outstanding_reservation_prevents_overcommit_and_drop_rolls_back() {
     let gpu = runtime(16);
     let reserved = gpu.reserve(ResourceKind::Texture, owner(1), 12).unwrap();

@@ -33,6 +33,7 @@ resolver = "2"
 [features]
 default = ["std"]
 std = []
+object-allocator = []
 tracing = ["dep:tracing"]
 
 [lib]

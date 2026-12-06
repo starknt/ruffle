@@ -18,6 +18,7 @@ mod gc_weak;
 pub mod lock;
 pub mod metrics;
 mod no_drop;
+mod object_allocator;
 mod static_wrapper;
 mod types;
 mod unsize;
@@ -51,5 +52,6 @@ pub use self::{
     gc::Gc,
     gc_weak::GcWeak,
     lock::{GcLock, GcRefLock, Lock, RefLock},
+    object_allocator::ObjectAllocator,
     static_wrapper::Static,
 };

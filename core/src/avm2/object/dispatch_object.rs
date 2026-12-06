@@ -6,7 +6,7 @@ use crate::avm2::object::script_object::ScriptObjectData;
 use crate::avm2::object::{Object, TObject};
 use core::fmt;
 use gc_arena::barrier::unlock;
-use gc_arena::{Collect, Gc, GcWeak, Mutation, lock::RefLock};
+use gc_arena::{Collect, Gc, GcWeak, Mutation, collect::Trace, lock::RefLock};
 use ruffle_common::utils::HasPrefixField;
 use std::cell::{Ref, RefMut};
 
@@ -51,8 +51,7 @@ impl fmt::Debug for DispatchObject<'_> {
     }
 }
 
-#[derive(Clone, Collect, HasPrefixField)]
-#[collect(no_drop)]
+#[derive(Clone, HasPrefixField)]
 #[repr(C, align(8))]
 pub struct DispatchObjectData<'gc> {
     /// Base script object
@@ -60,6 +59,18 @@ pub struct DispatchObjectData<'gc> {
 
     /// The dispatch list this object holds.
     dispatch: RefLock<DispatchList<'gc>>,
+}
+
+// SAFETY: Both fields are traced. Pruning only removes edges to previously
+// dropped listeners. A quiet dispatcher can then release their weak headers.
+unsafe impl<'gc> Collect<'gc> for DispatchObjectData<'gc> {
+    fn trace<C: Trace<'gc>>(&self, cc: &mut C) {
+        cc.trace(&self.base);
+        // SAFETY: No GC pointer is introduced by this mutation.
+        let mut listeners = unsafe { self.dispatch.as_ref_cell() }.borrow_mut();
+        listeners.prune_dropped_listeners();
+        cc.trace(&*listeners);
+    }
 }
 
 impl<'gc> DispatchObject<'gc> {

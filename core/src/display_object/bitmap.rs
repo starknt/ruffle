@@ -25,6 +25,10 @@ use std::cell::Cell;
 pub struct BitmapWeak<'gc>(GcWeak<'gc, BitmapGraphicData<'gc>>);
 
 impl<'gc> BitmapWeak<'gc> {
+    pub(super) fn is_dropped(self) -> bool {
+        self.0.is_dropped()
+    }
+
     pub fn upgrade(self, mc: &Mutation<'gc>) -> Option<Bitmap<'gc>> {
         self.0.upgrade(mc).map(Bitmap)
     }

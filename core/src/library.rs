@@ -1,7 +1,8 @@
 use crate::avm1::{PropertyMap as Avm1PropertyMap, PropertyMap};
 use crate::avm2::{Class as Avm2Class, Domain as Avm2Domain};
 use crate::backend::audio::SoundHandle;
-use crate::character::Character;
+use crate::bitmap::bitmap_data::BitmapData;
+use crate::character::{Character, CompressedBitmap};
 
 use crate::display_object::{Bitmap, Graphic, MorphShape, Text};
 use crate::font::{Font, FontDescriptor, FontLike, FontQuery, FontType};
@@ -95,6 +96,7 @@ pub struct MovieLibrary<'gc> {
     jpeg_tables: Option<Vec<u8>>,
     fonts: FontMap<'gc>,
     avm2_domain: Option<Avm2Domain<'gc>>,
+    shared_bitmap_placements: bool,
 }
 
 impl<'gc> MovieLibrary<'gc> {
@@ -107,6 +109,8 @@ impl<'gc> MovieLibrary<'gc> {
             jpeg_tables: None,
             fonts: Default::default(),
             avm2_domain: None,
+            shared_bitmap_placements: std::env::var_os("RUFFLE_SHARED_BITMAP_PLACEMENTS")
+                .is_some_and(|value| value == "1"),
         }
     }
 
@@ -231,10 +235,21 @@ impl<'gc> MovieLibrary<'gc> {
         match character {
             Character::Bitmap(bitmap) => {
                 let avm2_class = bitmap.avm2_class();
-                let bitmap = bitmap.compressed().decode().unwrap();
-                let bitmap = Bitmap::new(mc, id, bitmap, self.swf);
-                bitmap.set_avm2_bitmapdata_class(mc, avm2_class);
-                Some(bitmap.instantiate(mc).into())
+                let instance = match bitmap.compressed() {
+                    // Both lossless tags decode to RGBA at their declared dimensions.
+                    CompressedBitmap::Lossless(_) if self.shared_bitmap_placements => {
+                        let data = BitmapData::from_symbol(mc, bitmap.symbol_image());
+                        Bitmap::new_with_bitmap_data(mc, id, data, true, self.swf)
+                    }
+                    image => Bitmap::new(mc, id, image.decode().unwrap(), self.swf),
+                };
+                instance.set_avm2_bitmapdata_class(mc, avm2_class);
+                let placed = if self.shared_bitmap_placements {
+                    instance
+                } else {
+                    instance.instantiate(mc)
+                };
+                Some(placed.into())
             }
             Character::EditText(edit_text) => Some(edit_text.instantiate(mc).into()),
             Character::Graphic(graphic) => Some(graphic.instantiate(mc).into()),
@@ -382,6 +397,14 @@ impl<'gc> MovieLibraries<'gc> {
         Self(FnvHashMap::default())
     }
 
+    fn prune_dropped(&mut self) {
+        let previous = self.0.len();
+        self.0.retain(|_, (movie, _)| !movie.is_dropped());
+        if self.0.len() < previous && self.0.len() <= 1 && self.0.capacity() >= 8 {
+            self.0.shrink_to_fit();
+        }
+    }
+
     fn get(&self, key: SwfMovie<'gc>, mc: &Mutation<'gc>) -> Option<Ref<'gc, MovieLibrary<'gc>>> {
         self.0
             .get(&(key.as_ptr() as usize))?
@@ -403,7 +426,7 @@ impl<'gc> MovieLibraries<'gc> {
         let library = library.unwrap_or_else(|| {
             // Weak entries must not accumulate across repeated load/unload cycles.
             // Do not upgrade unrelated movies: doing so would resurrect garbage.
-            self.0.retain(|_, (movie, _)| !movie.is_dropped());
+            self.prune_dropped();
             let library = Gc::new(mc, RefLock::new(MovieLibrary::new(movie)));
             movie.attach_library(mc, library);
             self.0
@@ -490,6 +513,10 @@ impl<'gc> Library<'gc> {
             .values()
             .filter(|(movie, _)| !movie.is_dropped())
             .count()
+    }
+
+    pub(crate) fn prune_dropped_movies(&mut self) {
+        self.movie_libraries.prune_dropped();
     }
 
     pub fn known_movies<'a>(

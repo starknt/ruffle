@@ -797,6 +797,48 @@ fn native_allocation_reclaims_idle_storage_before_exceeding_the_budget() {
 
 #[test]
 #[ignore = "requires a Vulkan adapter"]
+fn cold_pool_storage_and_its_ticket_survive_recording_and_expire_after_completion() {
+    use crate::resource_scheduler::ReclaimClass;
+    use std::time::{Duration, Instant};
+
+    let device = device(4096);
+    let budget = crate::idle_pool::Budget::with_runtime(device.runtime());
+    let cached = device
+        .create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: 512,
+            usage: wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        })
+        .unwrap();
+    let mut encoder = device.create_command_encoder(&Default::default()).unwrap();
+    encoder.clear_buffer(&cached, 0, None);
+    cached.lease().set_idle(true);
+    budget.put(budget.key(), 1, 512, cached);
+    budget.retire_with(&encoder);
+    let start = Instant::now();
+    budget.end_frame(Some(start + Duration::from_secs(15)));
+    assert_eq!(
+        budget.end_frame(Some(start + Duration::from_secs(30))).0,
+        [0, 512]
+    );
+    let index = device.queue().submit([encoder.finish().unwrap()]).unwrap();
+    device
+        .poll(wgpu::PollType::Wait {
+            submission_index: Some(index),
+            timeout: Some(Duration::from_secs(2)),
+        })
+        .unwrap();
+    assert_eq!(
+        budget.end_frame(Some(start + Duration::from_secs(31))).0,
+        [0, 0]
+    );
+    assert_eq!(device.runtime().scheduler().bytes(ReclaimClass::Idle), 0);
+    assert_eq!(device.runtime().stats().total_bytes, 0);
+}
+
+#[test]
+#[ignore = "requires a Vulkan adapter"]
 fn soft_reclamation_retries_after_the_last_fence_without_an_allocation() {
     let original = device(4096);
     let mut config = original.runtime().config();

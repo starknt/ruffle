@@ -48,7 +48,7 @@ impl<'gc> StageObject<'gc> {
         Self(Gc::new(
             mc,
             StageObjectData {
-                base: ScriptObjectData::new(class),
+                base: ScriptObjectData::for_display(class),
                 display_object,
             },
         ))
@@ -82,7 +82,7 @@ impl<'gc> StageObject<'gc> {
         Self(Gc::new(
             activation.gc(),
             StageObjectData {
-                base: ScriptObjectData::new(class),
+                base: ScriptObjectData::for_display(class),
                 display_object,
             },
         ))

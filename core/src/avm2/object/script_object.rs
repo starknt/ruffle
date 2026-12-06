@@ -12,13 +12,16 @@ use crate::avm2::vtable::VTable;
 use crate::avm2::{Error, Multiname, QName};
 use crate::context::UpdateContext;
 use crate::string::AvmString;
-use gc_arena::barrier::{field, unlock};
+use gc_arena::barrier::unlock;
 use gc_arena::{
     Collect, DynamicRoot, Gc, GcWeak, Mutation, Rootable,
-    lock::{Lock, RefLock},
+    lock::{Lock, OnceLock, RefLock},
 };
-use std::cell::{Ref, RefMut};
+use std::cell::{OnceCell, Ref, RefMut};
 use std::fmt::Debug;
+
+#[cfg(test)]
+mod slot_tests;
 
 /// A class instance allocator that allocates `ScriptObject`s.
 pub fn scriptobject_allocator<'gc>(
@@ -64,8 +67,8 @@ pub struct ScriptObjectData<'gc> {
     /// Values stored on this object.
     values: RefLock<DynamicMap<DynamicKey<'gc>, Value<'gc>>>,
 
-    /// Slots stored on this object.
-    slots: Box<[Lock<Value<'gc>>]>,
+    /// Display instances read their vtable's immutable defaults until the first changed slot.
+    slots: OnceLock<Box<[Lock<Value<'gc>>]>>,
 
     /// Methods stored on this object.
     bound_methods: RefLock<Option<Box<MethodCache<FunctionObject<'gc>>>>>,
@@ -134,6 +137,14 @@ impl<'gc> ScriptObject<'gc> {
 }
 
 impl<'gc> ScriptObjectData<'gc> {
+    fn copy_slot_defaults(vtable: VTable<'gc>) -> Box<[Lock<Value<'gc>>]> {
+        vtable
+            .slot_table()
+            .iter()
+            .map(|slot| Lock::new(slot.default_value))
+            .collect()
+    }
+
     pub(super) fn prune_dropped_weak_keys(&self) {
         // SAFETY: Only removes entries. No new GC pointer can enter the object.
         unsafe { self.values.as_ref_cell() }
@@ -151,6 +162,14 @@ impl<'gc> ScriptObjectData<'gc> {
         )
     }
 
+    pub(super) fn for_display(instance_of: ClassObject<'gc>) -> Self {
+        Self::with_slot_defaults(
+            instance_of.inner_class_definition(),
+            Some(instance_of.prototype()),
+            instance_of.instance_vtable(),
+        )
+    }
+
     /// Create new custom object data of a given possibly-none class and prototype.
     /// This is a low-level function used to implement things like object allocators.
     /// This should *not* be used, unless you really need
@@ -161,19 +180,20 @@ impl<'gc> ScriptObjectData<'gc> {
         proto: Option<Object<'gc>>,
         vtable: VTable<'gc>,
     ) -> Self {
-        let slot_table = vtable.slot_table();
-        ruffle_memory::MemoryScope::sample_layout("fixedSlotsAtCreation", slot_table.len());
+        let mut data = Self::with_slot_defaults(instance_class, proto, vtable);
+        data.slots = OnceCell::from(Self::copy_slot_defaults(vtable)).into();
+        data
+    }
 
-        // We use `iter` and `collect` rather than setting elements of a Box<[]>
-        // or pushing to a Vec for better performance
-        let slots = slot_table
-            .iter()
-            .map(|slot_info| Lock::new(slot_info.default_value))
-            .collect::<Box<_>>();
-
-        ScriptObjectData {
+    fn with_slot_defaults(
+        instance_class: Class<'gc>,
+        proto: Option<Object<'gc>>,
+        vtable: VTable<'gc>,
+    ) -> Self {
+        ruffle_memory::MemoryScope::sample_layout("fixedSlotsAtCreation", vtable.slot_count());
+        Self {
             values: RefLock::new(Default::default()),
-            slots,
+            slots: OnceLock::new(),
             bound_methods: RefLock::new(None),
             proto: Lock::new(proto),
             instance_class,
@@ -279,19 +299,38 @@ impl<'gc> ScriptObjectWrapper<'gc> {
 
     #[inline(always)]
     pub fn get_slot(self, id: usize) -> Value<'gc> {
-        self.0
-            .slots
-            .get(id)
-            .cloned()
-            .map(|s| s.get())
-            .expect("Slot index out of bounds")
+        if let Some(slots) = self.0.slots.get() {
+            slots[id].get()
+        } else {
+            self.vtable().slot_table()[id].default_value
+        }
+    }
+
+    // Preserve the precise stored representation. AS3 equality can coerce values,
+    // compare the contents of XML objects, or conflate the two signs of zero.
+    fn same_slot_value(left: Value<'gc>, right: Value<'gc>) -> bool {
+        match (left, right) {
+            (Value::Null, Value::Null) | (Value::Undefined, Value::Undefined) => true,
+            (Value::Bool(a), Value::Bool(b)) => a == b,
+            (Value::Integer(a), Value::Integer(b)) => a == b,
+            (Value::Number(a), Value::Number(b)) => a.to_bits() == b.to_bits(),
+            (Value::String(a), Value::String(b)) => AvmString::ptr_eq(&a, &b),
+            (Value::Object(a), Value::Object(b)) => Object::ptr_eq(a, b),
+            _ => false,
+        }
     }
 
     /// Set a slot by its index.
     pub fn set_slot(self, id: usize, value: Value<'gc>, mc: &Mutation<'gc>) {
-        let slots_write = field!(Gc::write(mc, self.0), ScriptObjectData, slots).as_deref();
-
-        slots_write[id].unlock().set(value);
+        if self.0.slots.get().is_none()
+            && Self::same_slot_value(value, self.vtable().slot_table()[id].default_value)
+        {
+            return;
+        }
+        let slots = unlock!(Gc::write(mc, self.0), ScriptObjectData, slots)
+            .get_or_init(|| ScriptObjectData::copy_slot_defaults(self.vtable()));
+        // SAFETY: the write barrier above covers this object's exclusively owned slot array.
+        unsafe { slots[id].as_cell() }.set(value);
     }
 
     /// Retrieve a bound method from the method table.
@@ -376,9 +415,15 @@ impl<'gc> ScriptObjectWrapper<'gc> {
 
     pub fn set_vtable(&self, mc: &Mutation<'gc>, vtable: VTable<'gc>) {
         // Make sure both vtables have the same number of slots
-        assert_eq!(self.vtable().slot_count(), vtable.slot_count());
-
-        unlock!(Gc::write(mc, self.0), ScriptObjectData, vtable).set(vtable);
+        let old = self.vtable();
+        assert_eq!(old.slot_count(), vtable.slot_count());
+        let object = Gc::write(mc, self.0);
+        if old != vtable && old.slot_count() != 0 {
+            // The new table may declare different defaults for the same slot IDs.
+            unlock!(object, ScriptObjectData, slots)
+                .get_or_init(|| ScriptObjectData::copy_slot_defaults(old));
+        }
+        unlock!(object, ScriptObjectData, vtable).set(vtable);
     }
 
     pub fn class_name(self) -> QName<'gc> {

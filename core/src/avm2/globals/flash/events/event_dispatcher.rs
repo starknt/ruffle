@@ -38,6 +38,7 @@ pub fn add_event_listener<'gc>(
     let listener = args.get_function(activation, 1, "listener")?;
     let use_capture = args.get_bool(2);
     let priority = args.get_i32(3);
+    let use_weak_reference = args.get_bool(4);
     let wall_clock = !activation.context.host_playback.wall_classes.is_empty()
         && (activation.context.in_wall_clock_method()
             || listener
@@ -51,20 +52,26 @@ pub fn add_event_listener<'gc>(
                     )
                 }));
 
-    //TODO: If we ever get weak GC references, we should respect `useWeakReference`.
     dispatch_list
         .as_dispatch_mut(activation.gc())
         .expect("Internal properties should have what I put in them")
-        .add_event_listener(event_type, priority, listener, use_capture, wall_clock);
+        .add_event_listener(
+            event_type,
+            priority,
+            listener,
+            use_capture,
+            wall_clock,
+            use_weak_reference,
+        );
 
     if !activation.context.host_playback.wall_classes.is_empty()
         && (event_type.as_wstr() == b"timer" || event_type.as_wstr() == b"timerComplete")
-        && let Some((id, wall, mixed)) = dispatch_list
-            .as_dispatch_mut(activation.gc())
-            .expect("dispatcher")
-            .active_timer_clock()
     {
-        activation.context.timers.classify(id, wall, mixed);
+        let dispatcher = dispatch_list.as_dispatch_object().expect("dispatcher");
+        activation
+            .context
+            .timers
+            .classify_dispatcher(dispatcher, activation.context.gc_context);
     }
     Avm2::register_broadcast_listener(activation.context, this, event_type);
 
@@ -92,12 +99,12 @@ pub fn remove_event_listener<'gc>(
         .remove_event_listener(event_type, listener, use_capture);
     if !activation.context.host_playback.wall_classes.is_empty()
         && (event_type.as_wstr() == b"timer" || event_type.as_wstr() == b"timerComplete")
-        && let Some((id, wall, mixed)) = dispatch_list
-            .as_dispatch_mut(activation.gc())
-            .expect("dispatcher")
-            .active_timer_clock()
     {
-        activation.context.timers.classify(id, wall, mixed);
+        let dispatcher = dispatch_list.as_dispatch_object().expect("dispatcher");
+        activation
+            .context
+            .timers
+            .classify_dispatcher(dispatcher, activation.context.gc_context);
     }
 
     Ok(Value::Undefined)
@@ -112,7 +119,7 @@ pub fn has_event_listener<'gc>(
     let this = this.as_object().unwrap();
 
     let event_type = args.get_string(activation, 0);
-    Ok(events::has_listener(this, event_type).into())
+    Ok(events::has_listener(this, event_type, activation.gc()).into())
 }
 
 /// Implements `EventDispatcher.willTrigger`.
@@ -124,7 +131,7 @@ pub fn will_trigger<'gc>(
     let this = this.as_object().unwrap();
 
     let event_type = args.get_string(activation, 0);
-    if events::has_listener(this, event_type) {
+    if events::has_listener(this, event_type, activation.gc()) {
         return Ok(true.into());
     }
 

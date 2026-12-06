@@ -101,12 +101,12 @@ pub fn copy(
                 "non-copy node in copy graph",
             ));
         };
-        let input = if Some(pass.reads[0].resource) == temporary_key {
+        let input = if Some(pass.reads(&graph.versions)[0].resource) == temporary_key {
             &temporary.as_ref().unwrap().0
         } else {
             &source_texture.texture
         };
-        let output = if Some(pass.writes[0].resource) == temporary_key {
+        let output = if Some(pass.writes(&graph.versions)[0].resource) == temporary_key {
             &temporary.as_ref().unwrap().0
         } else {
             &destination_texture.texture

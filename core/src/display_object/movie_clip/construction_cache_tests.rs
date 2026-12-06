@@ -634,6 +634,266 @@ fn new_frame_script_is_queued_after_static_tree_was_cached() {
 }
 
 #[test]
+#[cfg(not(feature = "compact_frame_scripts"))]
+fn default_frame_script_table_keeps_direct_indices_and_releases_an_empty_tail() {
+    with_tree(|_, clip, context| {
+        let callback = context.avm2.classes().object.into();
+        for frame in [2, 4096] {
+            clip.register_frame_script(frame, Some(callback), context);
+        }
+        assert_eq!(clip.0.cell.borrow().frame_scripts.trace_slots(), 4097);
+        let saved = clip.0.cell.borrow().frame_scripts.clone();
+        clip.register_frame_script(4096, None, context);
+        assert_eq!(clip.0.cell.borrow().frame_scripts.trace_slots(), 3);
+        assert_eq!(clip.frame_script(2), Some(callback));
+        assert_eq!(saved.get(4096), Some(callback));
+        clip.register_frame_script(2, None, context);
+        assert!(clip.0.cell.borrow().frame_scripts.is_empty());
+        assert_eq!(clip.0.cell.borrow().frame_scripts.backing_bytes(), 0);
+        clip.register_frame_script(2, Some(callback), context);
+        assert_eq!(clip.frame_script(2), Some(callback));
+    });
+}
+
+#[test]
+#[cfg(feature = "compact_frame_scripts")]
+fn unregistering_frame_scripts_releases_their_table_and_empty_trace_slots() {
+    with_tree(|_, child, context| {
+        let callable = context.avm2.classes().object.into();
+        let slots = || {
+            let state = child.0.cell.borrow();
+            (
+                state.frame_scripts.trace_slots(),
+                state.frame_scripts.backing_bytes(),
+            )
+        };
+        for frame in [2, 63, 4096] {
+            child.register_frame_script(frame, Some(callable), context);
+        }
+        let full = slots();
+        child.register_frame_script(63, None, context);
+        child.register_frame_script(6000, None, context);
+        assert_eq!(slots(), (full.0 - 1, full.1));
+        assert_eq!(child.frame_script(4096), Some(callable));
+        child.register_frame_script(4096, None, context);
+        assert_eq!(child.frame_script(2), Some(callable));
+        assert!(!child.has_frame_script(63));
+        assert_eq!(slots().0, 1, "GC would still visit the removed high frames");
+        child.register_frame_script(2, None, context);
+        assert_eq!(slots(), (0, 0), "the last unregister left backing storage");
+        child.register_frame_script(5, Some(callable), context);
+        assert_eq!(child.frame_script(5), Some(callable));
+    });
+}
+
+#[test]
+#[cfg(feature = "compact_frame_scripts")]
+fn a_single_frame_callback_needs_no_separate_storage() {
+    with_tree(|_, clip, context| {
+        let first = context.avm2.classes().object.into();
+        let replacement = context.avm2.classes().array.into();
+        clip.register_frame_script(4095, Some(first), context);
+        clip.register_frame_script(2, None, context);
+        clip.register_frame_script(4095, Some(replacement), context);
+        assert_eq!(clip.frame_script(4095), Some(replacement));
+        assert!(!clip.has_frame_script(4094));
+        {
+            let state = clip.0.cell.borrow();
+            assert_eq!(
+                state.frame_scripts.backing_bytes(),
+                0,
+                "one callback allocated a table"
+            );
+            assert_eq!(state.frame_scripts.trace_slots(), 1);
+            assert!(size_of::<FrameScripts<'_>>() <= size_of::<Vec<Option<Avm2Object<'_>>>>());
+        }
+        clip.register_frame_script(3, Some(first), context);
+        assert_eq!(clip.frame_script(4095), Some(replacement));
+        assert_eq!(clip.frame_script(3), Some(first));
+        let allocated = clip.0.cell.borrow().frame_scripts.backing_bytes();
+        assert!(allocated > 0);
+        for _ in 0..2 {
+            clip.register_frame_script(4095, None, context);
+            assert_eq!(clip.0.cell.borrow().frame_scripts.trace_slots(), 2);
+            clip.register_frame_script(4095, Some(replacement), context);
+            assert_eq!(
+                clip.0.cell.borrow().frame_scripts.backing_bytes(),
+                allocated
+            );
+        }
+        clip.register_frame_script(3, None, context);
+        clip.register_frame_script(4095, None, context);
+        clip.register_frame_script(u16::MAX, Some(replacement), context);
+        assert_eq!(clip.frame_script(u16::MAX), Some(replacement));
+        assert_eq!(clip.0.cell.borrow().frame_scripts.backing_bytes(), 0);
+        clip.register_frame_script(u16::MAX, None, context);
+        assert!(clip.0.cell.borrow().frame_scripts.is_empty());
+    });
+}
+
+#[test]
+#[cfg(feature = "compact_frame_scripts")]
+fn two_distant_frame_scripts_keep_bounded_storage_when_reinstalled() {
+    with_tree(|_, clip, context| {
+        let first = context.avm2.classes().object.into();
+        let second = context.avm2.classes().array.into();
+        clip.register_frame_script(2, Some(first), context);
+        clip.register_frame_script(u16::MAX, Some(second), context);
+        let bytes = || clip.0.cell.borrow().frame_scripts.backing_bytes();
+        let initial = bytes();
+        assert!(
+            initial <= 2 * size_of::<(FrameNumber, Option<Avm2Object<'_>>)>(),
+            "two distant callbacks allocated {initial} bytes"
+        );
+        for _ in 0..4 {
+            clip.register_frame_script(2, None, context);
+            assert_eq!(clip.frame_script(u16::MAX), Some(second));
+            assert_eq!(bytes(), initial);
+            clip.register_frame_script(2, Some(first), context);
+            clip.register_frame_script(u16::MAX, None, context);
+            assert_eq!(clip.frame_script(2), Some(first));
+            assert_eq!(bytes(), initial);
+            clip.register_frame_script(u16::MAX, Some(second), context);
+        }
+        clip.register_frame_script(3, Some(second), context);
+        assert_eq!(clip.frame_script(2), Some(first));
+        assert_eq!(clip.frame_script(3), Some(second));
+        assert_eq!(clip.frame_script(u16::MAX), Some(second));
+        for frame in [u16::MAX, 2, 3] {
+            clip.register_frame_script(frame, None, context);
+        }
+        assert_eq!(bytes(), 0);
+    });
+}
+
+#[test]
+#[cfg(feature = "compact_frame_scripts")]
+fn sparse_frame_scripts_stay_small_across_three_callbacks_and_dense_removals() {
+    with_tree(|_, clip, context| {
+        let callback = context.avm2.classes().object.into();
+        let storage = || {
+            let state = clip.0.cell.borrow();
+            (
+                state.frame_scripts.trace_slots(),
+                state.frame_scripts.backing_bytes(),
+            )
+        };
+        for frame in [2, 3, u16::MAX] {
+            clip.register_frame_script(frame, Some(callback), context);
+        }
+        let allocated = storage().1;
+        assert!(
+            allocated < 512,
+            "three sparse callbacks allocated {allocated} bytes"
+        );
+        for _ in 0..4 {
+            clip.register_frame_script(u16::MAX, None, context);
+            clip.register_frame_script(u16::MAX, Some(callback), context);
+            assert_eq!(storage(), (3, allocated));
+        }
+        for frame in [2, 3] {
+            clip.register_frame_script(frame, None, context);
+        }
+        assert_eq!(storage().0, 1);
+        assert_eq!(clip.frame_script(u16::MAX), Some(callback));
+        clip.register_frame_script(u16::MAX, None, context);
+        for frame in 1..=256 {
+            clip.register_frame_script(frame, Some(callback), context);
+        }
+        for frame in 1..256 {
+            clip.register_frame_script(frame, None, context);
+        }
+        let (traced, bytes) = storage();
+        assert_eq!(traced, 1);
+        assert!(
+            bytes < 512,
+            "one remaining high callback retained {bytes} bytes"
+        );
+        assert_eq!(clip.frame_script(256), Some(callback));
+    });
+}
+
+#[test]
+#[cfg(feature = "compact_frame_scripts")]
+fn sparse_frame_scripts_keep_callbacks_when_the_low_frames_become_dense() {
+    with_tree(|_, clip, context| {
+        let original = context.avm2.classes().object.into();
+        let replacement = context.avm2.classes().array.into();
+        for frame in [u16::MAX, 2, 0] {
+            clip.register_frame_script(frame, Some(original), context);
+        }
+        let saved = clip.0.cell.borrow().frame_scripts.clone();
+        clip.register_frame_script(u16::MAX, None, context);
+        for frame in 1..=48 {
+            clip.register_frame_script(frame, Some(original), context);
+        }
+        assert!(matches!(
+            clip.0.cell.borrow().frame_scripts,
+            FrameScripts::Indexed(_)
+        ));
+        for frame in 0..=48 {
+            clip.register_frame_script(frame, Some(replacement), context);
+            assert_eq!(clip.frame_script(frame), Some(replacement));
+            clip.register_frame_script(frame, None, context);
+        }
+        assert!(clip.0.cell.borrow().frame_scripts.is_empty());
+        assert_eq!(saved.get(u16::MAX), Some(original));
+        assert_eq!(saved.get(2), Some(original));
+        assert_eq!(saved.get(48), None);
+    });
+}
+
+#[test]
+#[cfg(feature = "lifecycle_counts")]
+fn frame_script_storage_observation_counts_real_changes() {
+    use ruffle_render::profile::lifecycle::{COUNT_NAMES, Phase};
+    use ruffle_render::profile::{RenderMetrics, enter};
+
+    with_tree(|_, clip, context| {
+        let metrics = RenderMetrics::default();
+        let _guard = enter(Some(&metrics));
+        let callable = context.avm2.classes().object.into();
+        clip.register_frame_script(1024, Some(callable), context);
+        clip.register_frame_script(1024, Some(callable), context);
+        clip.register_frame_script(2, Some(callable), context);
+        let table_bytes = clip.0.cell.borrow().frame_scripts.backing_bytes();
+        clip.register_frame_script(1024, None, context);
+        clip.register_frame_script(1024, None, context);
+        clip.register_frame_script(2, None, context);
+        let frame = metrics.snapshot().lifecycle.values[Phase::Frame as usize];
+        let observed = |name| {
+            COUNT_NAMES
+                .iter()
+                .position(|field| *field == name)
+                .map(|index| frame[index])
+        };
+        for (name, expected) in [
+            ("frameScriptSet", 3),
+            ("frameScriptClear", 2),
+            ("frameScriptFirstSet", 1),
+            (
+                "frameScriptPromotions",
+                u64::from(cfg!(feature = "compact_frame_scripts")),
+            ),
+            ("frameScriptFirstSpan", 1025),
+            (
+                "frameScriptSlotsPruned",
+                if cfg!(feature = "compact_frame_scripts") {
+                    2
+                } else {
+                    1025
+                },
+            ),
+            ("frameScriptIndexedTables", 0),
+            ("frameScriptCapacityAddedBytes", table_bytes as u64),
+            ("frameScriptCapacityReleasedBytes", table_bytes as u64),
+        ] {
+            assert_eq!(observed(name), Some(expected), "{name}");
+        }
+    });
+}
+
+#[test]
 fn dirty_subtree_reparenting_invalidates_previously_settled_parent() {
     with_tree(|mut old_root, child, context| {
         let new_root = MovieClip::new(old_root.movie(), context.gc());
@@ -1108,5 +1368,31 @@ fn nested_shared_button_states_settle_and_wake_after_descendant_mutation() {
         root.construct_frame(context);
         root.run_frame_scripts(context);
         assert_eq!((VISITS.get(), SCRIPT_VISITS.get()), (0, 0));
+    });
+}
+
+#[test]
+fn instances_have_compact_independent_pending_imports() {
+    with_tree(|_, clip, context| {
+        let (_, handle) = MovieClipHandle::start_import(context, clip);
+        let source = context.dynamic_root.fetch(&handle.0);
+        let original_links = Rc::weak_count(&source.abort);
+        let copied_data = (*clip.0).clone();
+        assert_eq!(Rc::weak_count(&source.abort), original_links);
+        drop(copied_data);
+        let clone = clip.instantiate(context.gc());
+        clone.cancel_imports();
+        assert!(!source.abort.is_aborted());
+        clip.cancel_imports();
+        assert!(source.abort.is_aborted());
+        let field = std::mem::size_of_val(&clip.0.pending_imports);
+        println!(
+            "MovieClipData bytes={} pending import bytes={field}",
+            size_of::<MovieClipData>()
+        );
+        assert!(
+            field <= 2 * size_of::<usize>(),
+            "each empty instance pays {field} bytes"
+        );
     });
 }

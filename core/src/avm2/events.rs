@@ -4,11 +4,12 @@ use crate::avm2::Avm2;
 use crate::avm2::activation::Activation;
 use crate::avm2::function::FunctionArgs;
 use crate::avm2::globals::slots::flash_events_event_dispatcher as slots;
-use crate::avm2::object::{EventObject, FunctionObject, Object, TObject as _};
+use crate::avm2::object::{EventObject, FunctionObject, FunctionObjectWeak, Object, TObject as _};
 use crate::display_object::TDisplayObject;
 use crate::string::AvmString;
+use crate::timer::TimerClock;
 use either::Either;
-use gc_arena::Collect;
+use gc_arena::{Collect, Gc, GcWeak, Mutation};
 use smallvec::SmallVec;
 use std::cell::Ref;
 use std::collections::{HashMap, hash_map::Entry};
@@ -258,9 +259,17 @@ impl<'gc> Event<'gc> {
 pub struct DispatchList<'gc> {
     listeners: ListenerTypes<'gc>,
     timer: Option<(i32, bool)>,
+    has_weak_listeners: bool,
 }
 
 type EventHandlers<'gc> = SmallVec<[EventHandler<'gc>; 1]>;
+
+fn trim_listener_capacity(handlers: &mut EventHandlers<'_>) {
+    // Leave small or frequently refilled groups alone.
+    if handlers.capacity() >= 8 && handlers.len() <= handlers.capacity() / 4 {
+        handlers.shrink_to_fit();
+    }
+}
 
 #[derive(Clone, Collect)]
 #[collect(no_drop)]
@@ -275,6 +284,7 @@ impl<'gc> DispatchList<'gc> {
         Self {
             listeners: ListenerTypes::Inline(None),
             timer: None,
+            has_weak_listeners: false,
         }
     }
 
@@ -311,6 +321,7 @@ impl<'gc> DispatchList<'gc> {
         handler: FunctionObject<'gc>,
         use_capture: bool,
         wall_clock: bool,
+        use_weak_reference: bool,
     ) {
         let key = EventMapKey(event);
         // Allocate the hash index only when a second distinct event name arrives.
@@ -331,16 +342,22 @@ impl<'gc> DispatchList<'gc> {
             return;
         }
         // Equal-priority callbacks run in registration order.
-        let index = handlers.partition_point(|h| h.priority >= priority);
-        handlers.insert(
-            index,
-            EventHandler {
-                handler,
+        let flags = HandlerFlags {
+            use_capture,
+            wall_clock,
+        };
+        let entry = if use_weak_reference {
+            self.has_weak_listeners = true;
+            EventHandler::Weak(
+                flags,
                 priority,
-                wall_clock,
-                use_capture,
-            },
-        );
+                FunctionObjectWeak(Gc::downgrade(handler.0)),
+            )
+        } else {
+            EventHandler::Strong(flags, priority, handler)
+        };
+        let index = handlers.partition_point(|h| h.priority() >= priority);
+        handlers.insert(index, entry);
     }
 
     /// Remove an event handler from this dispatch list.
@@ -360,11 +377,7 @@ impl<'gc> DispatchList<'gc> {
                 .position(|h| h.matches(handler, use_capture))
             {
                 handlers.remove(pos);
-                // Release storage after a burst, without reallocating on each
-                // removal or when a second listener repeatedly comes and goes.
-                if handlers.capacity() >= 8 && handlers.len() <= handlers.capacity() / 4 {
-                    handlers.shrink_to_fit();
-                }
+                trim_listener_capacity(handlers);
             }
             handlers.is_empty()
         };
@@ -386,35 +399,84 @@ impl<'gc> DispatchList<'gc> {
     }
 
     /// Determine if there are any event listeners in this dispatch list.
-    pub fn has_event_listener(&self, event: AvmString<'gc>) -> bool {
-        self.get_event(event).is_some()
+    pub fn has_event_listener(&self, event: AvmString<'gc>, mc: &Mutation<'gc>) -> bool {
+        self.get_event(event)
+            .is_some_and(|handlers| handlers.iter().any(|h| h.resolve(mc).is_some()))
+    }
+
+    pub(super) fn prune_dropped_listeners(&mut self) {
+        if !self.has_weak_listeners {
+            return;
+        }
+        let mut has_weak = false;
+        let mut prune = |handlers: &mut EventHandlers<'gc>| {
+            let previous_len = handlers.len();
+            handlers.retain(|handler| match handler {
+                EventHandler::Weak(_, _, weak) if weak.0.is_dropped() => false,
+                EventHandler::Weak(..) => {
+                    has_weak = true;
+                    true
+                }
+                EventHandler::Strong(..) => true,
+            });
+            if handlers.is_empty() {
+                return false;
+            }
+            if handlers.len() != previous_len {
+                trim_listener_capacity(handlers);
+            }
+            true
+        };
+        match &mut self.listeners {
+            ListenerTypes::Inline(entry) => {
+                entry.take_if(|(_, handlers)| !prune(handlers));
+            }
+            ListenerTypes::Indexed(map) => {
+                map.retain(|_, handlers| prune(handlers));
+                if map.is_empty() {
+                    self.listeners = ListenerTypes::Inline(None);
+                } else if map.len() == 1 && map.capacity() >= 8 {
+                    let remaining = map.drain().next();
+                    self.listeners = ListenerTypes::Inline(remaining);
+                }
+            }
+        }
+        self.has_weak_listeners = has_weak;
     }
 
     /// Timer.onUpdate is shared playerglobal code; inspect the listeners on this exact instance.
     pub fn bind_timer(&mut self, id: i32, origin: bool) {
         self.timer = Some((id, origin));
     }
-    pub fn active_timer_clock(&self) -> Option<(i32, bool, bool)> {
+    pub(crate) fn active_timer_clock(&self, mc: &Mutation<'gc>) -> Option<(i32, TimerClock)> {
         let (id, origin) = self.timer?;
-        let (wall, game) = self.timer_clocks();
-        Some((id, origin || wall, (origin || wall) && game))
-    }
-    pub fn timer_clocks(&self) -> (bool, bool) {
-        let mut wall = false;
+        let mut wall = origin;
         let mut game = false;
+        let mut has_weak = false;
         for (name, handlers) in self.event_types() {
             if name.0.as_wstr() != b"timer" && name.0.as_wstr() != b"timerComplete" {
                 continue;
             }
             for handler in handlers {
-                if handler.wall_clock {
+                if handler.resolve(mc).is_none() {
+                    continue;
+                }
+                has_weak |= matches!(handler, EventHandler::Weak(..));
+                if handler.flags().wall_clock {
                     wall = true;
                 } else {
                     game = true;
                 }
             }
         }
-        (wall, game)
+        Some((
+            id,
+            TimerClock {
+                wall,
+                mixed: wall && game,
+                has_weak,
+            },
+        ))
     }
 
     /// Yield the event handlers on this dispatch list for a given event.
@@ -429,12 +491,13 @@ impl<'gc> DispatchList<'gc> {
         &'a self,
         event: AvmString<'gc>,
         use_capture: bool,
+        mc: &'a Mutation<'gc>,
     ) -> impl 'a + Iterator<Item = (FunctionObject<'gc>, bool)> {
         self.get_event(event)
             .into_iter()
             .flatten()
-            .filter(move |eh| eh.use_capture == use_capture)
-            .map(|eh| (eh.handler, eh.wall_clock))
+            .filter(move |eh| eh.flags().use_capture == use_capture)
+            .filter_map(move |eh| Some((eh.resolve(mc)?, eh.flags().wall_clock)))
     }
 }
 
@@ -444,24 +507,49 @@ impl Default for DispatchList<'_> {
     }
 }
 
-/// A single instance of an event handler.
-#[derive(Clone, Collect)]
+#[derive(Clone, Copy, Collect)]
 #[collect(no_drop)]
-struct EventHandler<'gc> {
-    /// The event handler to call.
-    handler: FunctionObject<'gc>,
-    priority: i32,
+struct HandlerFlags {
     wall_clock: bool,
-
-    /// Indicates if this handler should only be called for capturing events
-    /// (when `true`), or if it should only be called for bubbling and
-    /// at-target events (when `false`).
     use_capture: bool,
 }
 
+/// Placing the two flags beside the discriminant keeps both entries the size
+/// of the original callback pointer, priority and flags.
+#[derive(Clone, Copy, Collect)]
+#[collect(no_drop)]
+#[repr(u8)]
+enum EventHandler<'gc> {
+    Strong(HandlerFlags, i32, FunctionObject<'gc>),
+    Weak(HandlerFlags, i32, FunctionObjectWeak<'gc>),
+}
+
 impl<'gc> EventHandler<'gc> {
+    fn flags(&self) -> HandlerFlags {
+        match self {
+            Self::Strong(flags, ..) | Self::Weak(flags, ..) => *flags,
+        }
+    }
+
+    fn priority(&self) -> i32 {
+        match self {
+            Self::Strong(_, priority, _) | Self::Weak(_, priority, _) => *priority,
+        }
+    }
+
+    fn resolve(&self, mc: &Mutation<'gc>) -> Option<FunctionObject<'gc>> {
+        match self {
+            Self::Strong(_, _, listener) => Some(*listener),
+            Self::Weak(_, _, listener) => listener.0.upgrade(mc).map(FunctionObject),
+        }
+    }
+
     fn matches(&self, handler: FunctionObject<'gc>, use_capture: bool) -> bool {
-        self.use_capture == use_capture && std::ptr::eq(self.handler.as_ptr(), handler.as_ptr())
+        self.flags().use_capture == use_capture
+            && match self {
+                Self::Strong(_, _, listener) => Gc::ptr_eq(listener.0, handler.0),
+                Self::Weak(_, _, listener) => GcWeak::ptr_eq(listener.0, Gc::downgrade(handler.0)),
+            }
     }
 }
 
@@ -492,8 +580,12 @@ fn listeners<'gc>(dispatcher: Object<'gc>) -> Option<Ref<'gc, DispatchList<'gc>>
     )
 }
 
-pub(super) fn has_listener<'gc>(dispatcher: Object<'gc>, name: AvmString<'gc>) -> bool {
-    listeners(dispatcher).is_some_and(|list| list.has_event_listener(name))
+pub(super) fn has_listener<'gc>(
+    dispatcher: Object<'gc>,
+    name: AvmString<'gc>,
+    mc: &Mutation<'gc>,
+) -> bool {
+    listeners(dispatcher).is_some_and(|list| list.has_event_listener(name, mc))
 }
 
 fn dispatch_target(dispatcher: Object<'_>) -> Object<'_> {
@@ -523,8 +615,9 @@ pub(crate) fn dispatch_display_list_event<'gc>(
     bubbles: bool,
 ) {
     if context.avm2.show_debug_output()
-        || has_listener(dispatcher, name)
-        || ancestors(dispatch_target(dispatcher)).any(|parent| has_listener(parent, name))
+        || has_listener(dispatcher, name, context.gc())
+        || ancestors(dispatch_target(dispatcher))
+            .any(|parent| has_listener(parent, name, context.gc()))
     {
         let event = EventObject::bare_event_with_type(context, name, bubbles, false);
         Avm2::dispatch_event(context, event, dispatcher);
@@ -556,7 +649,9 @@ fn dispatch_event_to_target<'gc>(
     };
     let name = event.event().event_type();
     let use_capture = event.event().phase() == EventPhase::Capturing;
-    let handlers: SmallVec<[_; 1]> = list.iter_event_handlers(name, use_capture).collect();
+    let handlers: SmallVec<[_; 1]> = list
+        .iter_event_handlers(name, use_capture, activation.gc())
+        .collect();
     drop(list);
     if handlers.is_empty() {
         return;
@@ -715,13 +810,80 @@ mod tests {
     }
 
     #[test]
+    fn weak_listeners_fit_the_existing_handler_slot() {
+        assert_eq!(
+            std::mem::size_of::<EventHandler<'static>>(),
+            std::mem::size_of::<(FunctionObject<'static>, i32, bool, bool)>(),
+        );
+    }
+
+    #[test]
+    fn dormant_dispatcher_releases_capacity_after_a_weak_listener_burst() {
+        use crate::avm2::object::DispatchObject;
+        use gc_arena::{DynamicRoot, Gc, Rootable};
+
+        let session = PlayerBuilder::new()
+            .with_movie(SwfMovieData::empty(10, None))
+            .build();
+        let mut player = session.lock().unwrap();
+        let list: DynamicRoot<Rootable![DispatchObject<'_>]> =
+            player.mutate_with_update_context(|ctx| {
+                let event = AvmString::new_utf8(ctx.gc(), "effect");
+                let mut activation = Activation::from_nothing(ctx);
+                let list = DispatchObject::empty_list(&mut activation)
+                    .as_dispatch_object()
+                    .unwrap();
+                let handler = prototype_handler(&mut activation);
+                let scope = activation.create_scopechain();
+                let mut listeners = list.dispatch_mut(activation.gc());
+                listeners.add_event_listener(event, 0, handler, false, false, false);
+                for i in 0..128 {
+                    let receiver = FunctionObject::from_method(
+                        activation.context,
+                        handler.executable().as_method(),
+                        scope,
+                        None,
+                        None,
+                    );
+                    listeners.add_event_listener(event, 0, receiver, false, false, true);
+                    let name = AvmString::new_utf8(activation.gc(), &format!("effect-{i}"));
+                    listeners.add_event_listener(name, 0, receiver, false, false, true);
+                }
+                assert_eq!(listeners.get_event(event).unwrap().len(), 129);
+                activation
+                    .context
+                    .dynamic_root
+                    .stash(activation.gc(), Gc::new(activation.gc(), list))
+            });
+        for _ in 0..3 {
+            player.request_full_gc();
+            player.update(|_| {});
+        }
+        player.mutate_with_update_context(|ctx| {
+            let list = ctx.dynamic_root.fetch(&list).dispatch();
+            let event = AvmString::new_utf8(ctx.gc(), "effect");
+            let remaining = list.get_event(event).unwrap();
+            assert_eq!(remaining.len(), 1);
+            assert!(
+                remaining.capacity() <= 4,
+                "expired weak handlers left {} allocated slots",
+                remaining.capacity()
+            );
+            assert!(
+                matches!(list.listeners, ListenerTypes::Inline(_)),
+                "one surviving event name retained the index of the whole burst"
+            );
+        });
+    }
+
+    #[test]
     fn looking_up_unhandled_display_events_keeps_the_listener_map_empty() {
         gc_arena::arena::rootless_mutate(|mc| {
             let list = DispatchList::new();
             for event in ["added", "addedToStage", "removed", "removedFromStage"] {
                 let name = AvmString::new_utf8(mc, event);
-                assert_eq!(list.iter_event_handlers(name, true).count(), 0);
-                assert_eq!(list.iter_event_handlers(name, false).count(), 0);
+                assert_eq!(list.iter_event_handlers(name, true, mc).count(), 0);
+                assert_eq!(list.iter_event_handlers(name, false, mc).count(), 0);
             }
             assert_eq!(
                 list.event_types().count(),
@@ -741,28 +903,44 @@ mod tests {
             let complete = AvmString::new_utf8(ctx.gc(), "timerComplete");
             let mut activation = Activation::from_nothing(ctx);
             let handler = prototype_handler(&mut activation);
+            let mc = activation.gc();
 
             let mut list = DispatchList::new();
-            list.add_event_listener(name, i32::MIN, handler, false, true);
-            list.add_event_listener(name, i32::MAX, handler, false, false);
+            list.bind_timer(1, false);
+            let wall_only = TimerClock {
+                wall: true,
+                mixed: false,
+                has_weak: false,
+            };
+            list.add_event_listener(name, i32::MIN, handler, false, true, false);
+            list.add_event_listener(name, i32::MAX, handler, false, false, false);
             let bucket = std::ptr::from_ref(list.get_event(name).unwrap()).addr();
             let start = std::ptr::from_ref(&list).addr();
             assert!(
                 (start..start + std::mem::size_of_val(&list)).contains(&bucket),
                 "one event type allocated an external listener bucket"
             );
-            assert_eq!(list.iter_event_handlers(name, false).count(), 1);
-            assert_eq!(list.timer_clocks(), (true, false));
-            list.add_event_listener(name, i32::MAX, handler, true, false);
-            list.add_event_listener(complete, 0, handler, false, false);
-            assert_eq!(list.iter_event_handlers(name, true).count(), 1);
-            assert_eq!(list.timer_clocks(), (true, true));
+            assert_eq!(list.iter_event_handlers(name, false, mc).count(), 1);
+            assert_eq!(list.active_timer_clock(mc), Some((1, wall_only)));
+            list.add_event_listener(name, i32::MAX, handler, true, false, false);
+            list.add_event_listener(complete, 0, handler, false, false, false);
+            assert_eq!(list.iter_event_handlers(name, true, mc).count(), 1);
+            assert_eq!(
+                list.active_timer_clock(mc),
+                Some((
+                    1,
+                    TimerClock {
+                        mixed: true,
+                        ..wall_only
+                    }
+                ))
+            );
             list.remove_event_listener(name, handler, true);
             list.remove_event_listener(complete, handler, false);
-            assert_eq!(list.timer_clocks(), (true, false));
-            assert!(!list.has_event_listener(complete));
+            assert_eq!(list.active_timer_clock(mc), Some((1, wall_only)));
+            assert!(!list.has_event_listener(complete, mc));
             list.remove_event_listener(name, handler, false);
-            assert!(!list.has_event_listener(name));
+            assert!(!list.has_event_listener(name, mc));
         });
     }
 
@@ -783,12 +961,12 @@ mod tests {
                 .collect();
             for indexed in [false, true] {
                 let mut list = DispatchList::new();
-                list.add_event_listener(name, -1, permanent, false, true);
+                list.add_event_listener(name, -1, permanent, false, true, false);
                 if indexed {
-                    list.add_event_listener(other, 0, permanent, true, true);
+                    list.add_event_listener(other, 0, permanent, true, true, false);
                 }
                 for &function in &temporary {
-                    list.add_event_listener(name, 1, function, false, false);
+                    list.add_event_listener(name, 1, function, false, false, false);
                 }
                 for &function in &temporary {
                     list.remove_event_listener(name, function, false);

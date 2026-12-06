@@ -1,4 +1,6 @@
 use core::{cell::Cell, mem};
+#[cfg(feature = "object-allocator")]
+mod object_allocation;
 #[cfg(feature = "std")]
 use std::{array, collections::HashMap, rc::Rc};
 
@@ -28,6 +30,93 @@ fn simple_allocation() {
     arena.mutate(|_mc, root| {
         assert_eq!(*((*root).test), 42);
     });
+}
+
+#[test]
+fn sweep_allocations_partition_live_block_bytes() {
+    let mut arena = Arena::<Rootable![(Gc<'_, u8>, GcWeak<'_, [u64; 19]>)]>::new(|mc| {
+        (Gc::new(mc, 7), Gc::downgrade(Gc::new(mc, [0; 19])))
+    });
+    let metrics = arena.metrics().clone();
+    let retained_bytes = metrics.total_gc_bytes();
+    arena.mutate(|mc, _| {
+        for _ in 0..128 {
+            Gc::new(mc, [0u8; 31]);
+        }
+    });
+    arena.finish_marking().unwrap().start_sweeping();
+    let start = metrics.total_gc_bytes();
+    arena.mutate(|mc, _| {
+        Gc::new(mc, 1u8);
+    });
+    let first = metrics.total_gc_bytes() - start;
+    assert!(!arena.finish_cycle_until(|| true));
+    let halfway = metrics.total_gc_bytes();
+    assert!(halfway < start);
+    arena.mutate(|mc, _| {
+        Gc::new(mc, [0u64; 97]);
+    });
+    let second = metrics.total_gc_bytes() - halfway;
+    arena.finish_cycle();
+    let last = metrics.last_completed_cycle();
+    assert_eq!((last.remembered, last.objects, last.freed), (2, 4, 128));
+    assert_eq!(last.allocated_during_sweep_bytes, first + second);
+    assert_eq!(
+        last.bytes - last.allocated_during_sweep_bytes,
+        retained_bytes
+    );
+    arena.mutate(|mc, root| {
+        assert_eq!(*root.0, 7);
+        assert!(root.1.upgrade(mc).is_none());
+    });
+    arena.finish_cycle();
+    let next = metrics.last_completed_cycle();
+    assert_eq!(
+        (next.allocated_during_sweep_bytes, next.bytes),
+        (0, retained_bytes)
+    );
+}
+
+#[test]
+fn sweep_allocations_can_spend_the_next_sleep_allowance_once() {
+    for (enabled, previous_debt, expected, adjusted) in [
+        (false, 0.0, 0.0, false),
+        (true, 0.0, 20.0, true),
+        (true, 300.0, 64.0, false),
+    ] {
+        let mut arena = Arena::<Rootable![Gc<'_, u32>]>::new(|mc| Gc::new(mc, 42));
+        let metrics = arena.metrics().clone();
+        arena.finish_cycle();
+        metrics.set_sweep_wakeup(enabled);
+        metrics.set_pacing(Pacing {
+            min_sleep: 4,
+            sleep_factor: 0.0,
+            ..Pacing::STOP_THE_WORLD
+        });
+        arena.finish_marking().unwrap().start_sweeping();
+        arena.mutate(|mc, _| {
+            for i in 0..24 {
+                Gc::new(mc, i);
+            }
+        });
+        metrics.adjust_debt(previous_debt);
+        arena.finish_cycle();
+        assert_eq!(metrics.allocation_debt(), expected);
+        assert_eq!(
+            metrics.last_completed_cycle().sweep_wakeup_adjusted,
+            adjusted
+        );
+        if expected > 0.0 {
+            arena.collect_debt();
+            assert_eq!(metrics.total_gc_count(), 1);
+            assert_eq!(metrics.allocation_debt(), 0.0);
+            let completed = metrics.last_completed_cycle();
+            assert!(!completed.sweep_wakeup_adjusted);
+            arena.collect_debt();
+            assert_eq!(metrics.last_completed_cycle(), completed);
+        }
+        arena.mutate(|_, root| assert_eq!(**root, 42));
+    }
 }
 
 #[test]

@@ -44,6 +44,34 @@ mod tests {
     }
 
     #[test]
+    fn replacing_a_display_vtable_preserves_the_objects_original_slot_defaults() {
+        use crate::avm2::object::{StageObject, TObject};
+        use crate::avm2::value::Value;
+        use crate::display_object::Graphic;
+
+        let player = crate::PlayerBuilder::new().build();
+        player.lock().unwrap().mutate_with_update_context(|context| {
+            let class = context.avm2.classes().shape;
+            let shape = Graphic::empty(context);
+            let object = StageObject::for_display_object(context.gc(), shape.into(), class).base();
+            let original = class.instance_vtable();
+            let mut defaults = original.slot_table().to_owned();
+            let id = defaults.iter().position(|slot| matches!(slot.default_value, Value::Null)).unwrap();
+            defaults[id].default_value = Value::Integer(17);
+            let replacement = VTable(Gc::new(context.gc(), VTableData {
+                slot_table: defaults.into_boxed_slice(),
+                ..Default::default()
+            }));
+
+            object.set_vtable(context.gc(), replacement);
+            assert!(object.vtable() == replacement);
+            assert!(matches!(object.get_slot(id), Value::Null));
+            object.set_slot(id, Value::Number(-0.0), context.gc());
+            assert!(matches!(object.get_slot(id), Value::Number(n) if n.to_bits() == (-0.0_f64).to_bits()));
+        });
+    }
+
+    #[test]
     fn published_trait_names_do_not_rescan_properties_per_inheritor() {
         let _scope = ruffle_render::profile::enter(None);
         let player = crate::player::PlayerBuilder::new().build();

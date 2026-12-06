@@ -139,8 +139,12 @@ impl StubCollection {
         Self::default()
     }
 
+    pub(crate) fn contains(&self, stub: &Stub) -> bool {
+        self.inner.contains(stub)
+    }
+
     pub fn encounter(&mut self, stub: &Stub) {
-        if !self.inner.contains(stub) {
+        if !self.contains(stub) {
             tracing::warn!("Encountered stub: {stub}");
             self.inner.insert(stub.clone());
         }

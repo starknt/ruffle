@@ -62,13 +62,14 @@ pub fn start<'gc>(
             let list = crate::avm2::globals::flash::events::event_dispatcher::dispatch_list(
                 activation, this,
             )?;
-            let mut listeners = list
-                .as_dispatch_mut(activation.gc())
-                .expect("event dispatcher");
-            listeners.bind_timer(id, origin);
-            if let Some((id, wall, mixed)) = listeners.active_timer_clock() {
-                activation.context.timers.classify(id, wall, mixed);
-            }
+            let dispatcher = list.as_dispatch_object().expect("event dispatcher");
+            dispatcher
+                .dispatch_mut(activation.gc())
+                .bind_timer(id, origin);
+            activation
+                .context
+                .timers
+                .classify_dispatcher(dispatcher, activation.context.gc_context);
         }
         this.set_slot(slots::_TIMER_ID, id.into(), activation)?;
     }

@@ -244,6 +244,41 @@ mod tests {
     use gc_arena::{Arena, Rootable};
 
     #[test]
+    fn quiet_orphans_release_the_previous_phase_snapshot_and_oversized_storage() {
+        use crate::display_object::TDisplayObject;
+        let mut arena = Arena::<Rootable![(OrphanManager<'_>, MovieClip<'_>)]>::new(|mc| {
+            let movie = SwfMovie::new(mc, SwfMovieData::empty(10, None));
+            let mut manager = OrphanManager::default();
+            let held = MovieClip::new(movie, mc);
+            held.set_placed_by_avm2_script(true);
+            manager.add_orphan_obj(held.into());
+            for _ in 0..256 {
+                manager.add_orphan_obj(MovieClip::new(movie, mc).into());
+            }
+            manager.worklist = Worklist::new(manager.orphans.clone(), mc).map(Rc::new);
+            assert!(manager.worklist.is_some());
+            (manager, held)
+        });
+        arena.finish_cycle();
+        arena.mutate_root(|mc, (manager, held)| {
+            // A reentrant phase is allowed to finish against its old snapshot.
+            let walking = manager.worklist.clone().unwrap();
+            manager.cleanup_dead_orphans(mc);
+            assert_eq!(manager.orphans.len(), 1);
+            assert_eq!(manager.orphans[0].as_ptr(), held.downgrade().as_ptr());
+            assert_eq!(walking.members.len(), 257);
+            assert!(
+                manager.worklist.is_none(),
+                "quiet orphans kept an obsolete phase snapshot"
+            );
+            assert!(
+                manager.orphans.capacity() <= 8,
+                "quiet orphans kept peak vector capacity"
+            );
+        });
+    }
+
+    #[test]
     fn worklist_snapshot_keeps_only_weak_movie_references() {
         let mut arena = Arena::<Rootable![OrphanManager<'_>]>::new(|mc| {
             let movie = SwfMovie::new(mc, SwfMovieData::empty(10, None));

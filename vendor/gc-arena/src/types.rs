@@ -8,7 +8,7 @@ use core::{
     ptr::{self, NonNull},
 };
 
-use crate::{collect::Collect, context::Context};
+use crate::{ObjectAllocator, collect::Collect, context::Context};
 
 /// A thin-pointer-sized pointer to a type-erased GC object.
 ///
@@ -37,12 +37,12 @@ impl<'gc, T: Collect<'gc>> GcPtr<T> {
     ///
     /// Panics if there is no valid layout we can allocate.
     #[inline(always)]
-    pub(crate) fn alloc(value: T) -> (Self, usize) {
+    pub(crate) fn alloc(value: T, allocator: ObjectAllocator) -> (Self, usize) {
         unsafe {
             let gc_layout = GcLayout::new(Layout::new::<T>()).expect("no layout for GC allocation");
             let gc_header = GcHeader::new::<T>();
 
-            let bytes = alloc::alloc(gc_layout.alloc_layout);
+            let bytes = allocator.allocate(gc_layout.alloc_layout);
             let Some(bytes) = NonNull::new(bytes) else {
                 alloc::handle_alloc_error(gc_layout.alloc_layout);
             };
@@ -138,14 +138,15 @@ impl<T: ?Sized> GcPtr<T> {
     ///
     /// # Safety:
     ///
-    /// The pointer must not already be deallocated.
+    /// The pointer must not already be deallocated. The allocator must be the
+    /// one used by this object's owning context.
     #[inline(always)]
-    pub(crate) unsafe fn dealloc(self) -> usize {
+    pub(crate) unsafe fn dealloc(self, allocator: ObjectAllocator) -> usize {
         let gc_layout = GcLayout::new(self.header().vtable().value_layout).unwrap();
         unsafe {
             let ptr = gc_layout.alloc_ptr(self.0).as_ptr();
             // SAFETY: the pointer was allocated with this layout.
-            alloc::dealloc(ptr, gc_layout.alloc_layout);
+            allocator.deallocate(ptr, gc_layout.alloc_layout);
         }
         gc_layout.alloc_layout.size()
     }

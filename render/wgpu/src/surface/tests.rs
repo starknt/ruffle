@@ -59,6 +59,124 @@ fn measured_vulkan_adapters_select_the_verified_defaults_without_overrides() {
 
 #[cfg(target_os = "linux")]
 #[test]
+#[ignore = "requires Linux NVIDIA Vulkan and RUFFLE_VK_POOL_TRIM=decay"]
+fn warm_command_buffers_survive_short_pauses_and_only_cold_excess_is_released() {
+    use std::collections::HashSet;
+    use std::time::Duration;
+    use wgpu::hal::{CommandEncoder as _, Device as _, api::Vulkan};
+
+    let descriptors = gpu();
+    assert_eq!(descriptors.adapter.get_info().vendor, 0x10de);
+    // The test discards every recording before reset. Nothing from these
+    // encoders is submitted or accessible to another device.
+    unsafe {
+        let device = descriptors.device.as_hal::<Vulkan>().unwrap();
+        let queue = descriptors.queue.as_hal::<Vulkan>().unwrap();
+        let desc = wgpu::hal::CommandEncoderDescriptor {
+            label: None,
+            queue: &*queue,
+        };
+        let mut portrait = device.create_command_encoder(&desc).unwrap();
+        let mut other = device.create_command_encoder(&desc).unwrap();
+        let mut warm = HashSet::new();
+        let mut original = HashSet::new();
+        for i in 0..864 {
+            portrait.begin_encoding(None).unwrap();
+            let handle = portrait.raw_handle();
+            assert!(original.insert(handle));
+            if i < 512 {
+                warm.insert(handle);
+            }
+            portrait.discard_encoding();
+        }
+        portrait.reset_all(std::iter::empty());
+        let initial = device.command_pool_trim_counts().unwrap();
+        let initial_activity = device.command_pool_buffer_activity().unwrap();
+        std::thread::sleep(Duration::from_millis(4200));
+        other.reset_all(std::iter::empty());
+        assert_eq!(device.command_pool_trim_counts().unwrap(), initial);
+        for _ in 0..864 {
+            portrait.begin_encoding(None).unwrap();
+            assert!(original.contains(&portrait.raw_handle()));
+            portrait.discard_encoding();
+        }
+        portrait.reset_all(std::iter::empty());
+        assert_eq!(
+            device.command_pool_buffer_activity().unwrap(),
+            initial_activity
+        );
+        std::thread::sleep(Duration::from_millis(15_100));
+        // This encoder is busy. Its own traffic must not extend the idle
+        // lifetime of the fully retired portrait encoder.
+        for _ in 0..864 {
+            other.begin_encoding(None).unwrap();
+            other.discard_encoding();
+        }
+        other.reset_all(std::iter::empty());
+        let after = device.command_pool_trim_counts().unwrap();
+        assert_eq!(after[2] - initial[2], 1, "release the cold excess pool");
+        assert_eq!(after[3] - initial[3], 512);
+        let [allocated, trimmed] = device.command_pool_buffer_activity().unwrap();
+        assert_eq!(trimmed - initial_activity[1], 864 - 512);
+        for _ in 0..512 {
+            portrait.begin_encoding(None).unwrap();
+            assert!(
+                warm.remove(&portrait.raw_handle()),
+                "reuse a recorded primary buffer"
+            );
+            portrait.discard_encoding();
+        }
+        portrait.reset_all(std::iter::empty());
+        for _ in 0..864 {
+            portrait.begin_encoding(None).unwrap();
+            portrait.discard_encoding();
+        }
+        portrait.reset_all(std::iter::empty());
+        assert_eq!(
+            device.command_pool_buffer_activity().unwrap()[0] - allocated,
+            864 - 512
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires Linux NVIDIA Vulkan and RUFFLE_VK_POOL_TRIM=decay"]
+fn a_sole_encoder_reclaims_its_cold_buffer_pool_on_reopen() {
+    use std::time::Duration;
+    use wgpu::hal::{CommandEncoder as _, Device as _, api::Vulkan};
+
+    let descriptors = gpu();
+    assert_eq!(descriptors.adapter.get_info().vendor, 0x10de);
+    // No queue submits, polling background task, or second encoder drives the grace period.
+    unsafe {
+        let device = descriptors.device.as_hal::<Vulkan>().unwrap();
+        let queue = descriptors.queue.as_hal::<Vulkan>().unwrap();
+        let desc = wgpu::hal::CommandEncoderDescriptor {
+            label: None,
+            queue: &*queue,
+        };
+        let mut encoder = device.create_command_encoder(&desc).unwrap();
+        for _ in 0..576 {
+            encoder.begin_encoding(None).unwrap();
+            encoder.discard_encoding();
+        }
+        encoder.reset_all(std::iter::empty());
+        let before = device.command_pool_buffer_activity().unwrap();
+        std::thread::sleep(Duration::from_millis(15_100));
+        encoder.begin_encoding(None).unwrap();
+        assert_eq!(
+            device.command_pool_buffer_activity().unwrap(),
+            [before[0], before[1] + 64],
+            "a cold reopen should detach the idle overflow"
+        );
+        encoder.discard_encoding();
+        encoder.reset_all(std::iter::empty());
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 #[ignore = "requires NVIDIA Vulkan; run with the validation layer and each pool trim mode"]
 fn retired_vulkan_pool_can_be_reclaimed_and_reused_while_another_encoder_is_active() {
     use std::time::{Duration, Instant};
@@ -165,7 +283,7 @@ fn retired_vulkan_pool_can_be_reclaimed_and_reused_while_another_encoder_is_acti
 
 #[cfg(target_os = "linux")]
 #[test]
-#[ignore = "requires Linux NVIDIA Vulkan and RUFFLE_VK_POOL_TRIM=pool or split"]
+#[ignore = "requires Linux NVIDIA Vulkan and RUFFLE_VK_POOL_TRIM=pool, split or decay"]
 fn concurrent_vulkan_submissions_can_retire_or_destroy_their_parked_pools() {
     use std::sync::{Barrier, Mutex};
     use std::time::Duration;
@@ -174,10 +292,10 @@ fn concurrent_vulkan_submissions_can_retire_or_destroy_their_parked_pools() {
     let descriptors = gpu();
     let barrier = Barrier::new(2);
     let submit = Mutex::new(());
-    let count = if std::env::var("RUFFLE_VK_POOL_TRIM").as_deref() == Ok("split") {
-        1536
-    } else {
-        800
+    let (count, quiet_ms) = match std::env::var("RUFFLE_VK_POOL_TRIM").as_deref() {
+        Ok("split") => (1536, 4050),
+        Ok("decay") => (800, 15_100),
+        _ => (800, 4050),
     };
     // Each worker owns its encoder and fence. Queue access is serialized, and
     // both submissions are enqueued before either worker recycles its buffers.
@@ -215,7 +333,7 @@ fn concurrent_vulkan_submissions_can_retire_or_destroy_their_parked_pools() {
                     heavy.reset_all(buffers.into_iter());
                     light.begin_encoding(None).unwrap();
                     barrier.wait();
-                    std::thread::sleep(Duration::from_millis(4050));
+                    std::thread::sleep(Duration::from_millis(quiet_ms));
                     barrier.wait();
                     if worker == 0 {
                         drop(heavy);
@@ -3602,7 +3720,7 @@ fn repeated_small_filtered_draws_match_fresh_pixels_after_edits_and_idle() {
         let mut display_leases = Vec::new();
         // After the edits, cycle 33 groups of eight distinct subpixel placements.
         // Replaying the cycle exercises more than one atlas page.
-        for frame in 0usize..73 {
+        for frame in 0usize..78 {
             if frame == 2 {
                 renderer
                     .update_texture(
@@ -3626,13 +3744,17 @@ fn repeated_small_filtered_draws_match_fresh_pixels_after_edits_and_idle() {
                 let handle = renderer
                     .create_bitmap_cache(12.try_into().unwrap(), 16.try_into().unwrap())
                     .unwrap();
+                if frame == 4 && i == 0 {
+                    // One destination already has storage before the eight atlas replays.
+                    crate::as_texture(&handle, &descriptors.device).unwrap();
+                }
                 let mut content = CommandList::new();
                 content.render_bitmap(
                     source.clone(),
                     Transform {
                         matrix: Matrix::translate(
                             Twips::from_pixels(3.0 + f64::from(i) / 8.0),
-                            Twips::new(100 + frame.saturating_sub(6) as i32 % 33),
+                            Twips::new(100 + frame.min(72).saturating_sub(6) as i32 % 33),
                         ),
                         ..Default::default()
                     },
@@ -3641,15 +3763,30 @@ fn repeated_small_filtered_draws_match_fresh_pixels_after_edits_and_idle() {
                     PixelRegion::for_whole_size(4, 4),
                 );
                 let radius = if frame == 3 { 5.0 } else { 3.0 };
+                let mut filters = vec![Filter::BlurFilter(swf::BlurFilter {
+                    blur_x: swf::Fixed16::from_f32(radius),
+                    blur_y: swf::Fixed16::from_f32(radius),
+                    flags: swf::BlurFilterFlags::from_passes(1),
+                })];
+                let mut clear = Color::TRANSPARENT;
+                if frame >= 73 {
+                    // Reuse the maximum filter chain with a different clear color.
+                    // Both colors reach the same atlas index for this source.
+                    filters.push(Filter::ColorMatrixFilter(Default::default()));
+                    let mut last = swf::ColorMatrixFilter::default();
+                    if frame == 77 {
+                        last.matrix[4] = 128.0;
+                    }
+                    filters.push(Filter::ColorMatrixFilter(last));
+                    if matches!(frame, 74 | 75) {
+                        clear = Color::WHITE;
+                    }
+                }
                 entries.push(BitmapCacheEntry {
                     handle: handle.clone(),
                     commands: content,
-                    clear: Color::TRANSPARENT,
-                    filters: vec![Filter::BlurFilter(swf::BlurFilter {
-                        blur_x: swf::Fixed16::from_f32(radius),
-                        blur_y: swf::Fixed16::from_f32(radius),
-                        flags: swf::BlurFilterFlags::from_passes(1),
-                    })],
+                    clear,
+                    filters,
                 });
                 if packet {
                     display_leases.push(renderer.retain_bitmap_cache(&handle).unwrap());
@@ -3681,9 +3818,14 @@ fn repeated_small_filtered_draws_match_fresh_pixels_after_edits_and_idle() {
             }
             let image = renderer.capture_frame().unwrap().unwrap().into_raw();
             let work = metrics.snapshot().work.delta(before);
+            assert!(work.filtered_tile_hits_on_unmaterialized_targets <= work.filtered_tile_hits);
+            assert_eq!(
+                work.filtered_tile_unmaterialized_target_pixels,
+                work.filtered_tile_hits_on_unmaterialized_targets * 12 * 16
+            );
             if reuse {
                 assert_eq!(image, reference[frame], "frame {frame}");
-                if matches!(frame, 2 | 3 | 5) {
+                if matches!(frame, 2 | 3 | 5 | 73 | 74 | 76 | 77) {
                     assert_eq!(work.filtered_tile_hits, 0, "frame {frame}");
                 }
                 if frame == 4 {
@@ -3692,6 +3834,18 @@ fn repeated_small_filtered_draws_match_fresh_pixels_after_edits_and_idle() {
                         work.filtered_tile_hits, 8,
                         "changing the blur evicted all eight earlier variants"
                     );
+                    for (key, expected) in [
+                        ("filtered_tile_hits_on_unmaterialized_targets", 7),
+                        ("filtered_tile_unmaterialized_target_pixels", 7 * 12 * 16),
+                    ] {
+                        assert_eq!(
+                            work.entries()
+                                .find(|(name, _)| *name == key)
+                                .map(|(_, n)| n),
+                            Some(expected),
+                            "{key}, packet={packet}"
+                        );
+                    }
                 }
                 if frame == 6 {
                     assert!(
@@ -3703,7 +3857,7 @@ fn repeated_small_filtered_draws_match_fresh_pixels_after_edits_and_idle() {
                         "a small particle animation should fit in a small cache"
                     );
                 }
-                if frame >= 40 {
+                if (40..=72).contains(&frame) || frame == 75 {
                     assert_eq!(
                         work.filtered_tile_hits, 8,
                         "rerendered animation frame {frame}"
@@ -3721,7 +3875,7 @@ fn repeated_small_filtered_draws_match_fresh_pixels_after_edits_and_idle() {
                     assert!(display_leases.last().unwrap().bitmap().is_some());
                 }
             } else {
-                if matches!(frame, 2 | 3) {
+                if matches!(frame, 2 | 3 | 74 | 76 | 77) {
                     assert_ne!(reference[frame - 1], image);
                 }
                 reference.push(image);
@@ -4184,6 +4338,330 @@ fn convolution_sharpens_pixels_in_bitmap_and_display_filters() {
     };
     for (image, _) in render_filter_chain_test(&gpu(), &[filter], gray_row([20, 40, 90]), 3, 1) {
         assert_eq!(image, gray_row([0, 10, 140]), "sharpen with clamped edges");
+    }
+}
+
+#[test]
+#[ignore = "requires a Vulkan adapter"]
+fn draw_local_filter_results_stay_independent_until_the_last_reader() {
+    use ruffle_render::{backend::BitmapCacheEntry, bitmap::PixelRegion, filters::Filter};
+
+    let mut descriptors = gpu();
+    let settings = Arc::get_mut(&mut descriptors).unwrap();
+    settings.filter_cache_writeback = crate::descriptors::FilterCacheWriteback::Transfer;
+    settings.draw_filter_output = true;
+    let output = TextureTarget::new(&descriptors.device, (8, 8)).unwrap();
+    let mut renderer = WgpuRenderBackend::with_options(descriptors, output, false).unwrap();
+    let mut fresh = || {
+        renderer
+            .create_bitmap_cache(8.try_into().unwrap(), 8.try_into().unwrap())
+            .unwrap()
+    };
+    let red = fresh();
+    let blue = fresh();
+    let green = fresh();
+    let entry = |handle, clear| BitmapCacheEntry {
+        handle,
+        commands: CommandList::new(),
+        clear,
+        filters: vec![Filter::default()],
+    };
+    let metrics = ruffle_render::profile::RenderMetrics::default();
+    let _scope = ruffle_render::profile::enter(Some(&metrics));
+    let colors = [
+        Color {
+            r: 255,
+            ..Color::BLACK
+        },
+        Color {
+            b: 255,
+            ..Color::BLACK
+        },
+        Color {
+            g: 255,
+            ..Color::BLACK
+        },
+    ];
+    for (handle, color) in [red.clone(), blue.clone(), green.clone()]
+        .into_iter()
+        .zip(colors)
+    {
+        renderer
+            .render_offscreen_caches(vec![entry(handle, color)], StageQuality::High)
+            .unwrap()
+            .unwrap();
+    }
+    let first_writes = metrics.snapshot().work;
+    renderer
+        .render_offscreen_caches(vec![entry(red.clone(), Color::WHITE)], StageQuality::Low)
+        .unwrap()
+        .unwrap();
+    // Keep the earlier images alive through a second write and pool reuse.
+    for (handle, expected) in [
+        (red, [255, 255, 255, 255]),
+        (blue, [0, 0, 255, 255]),
+        (green, [0, 255, 0, 255]),
+    ] {
+        renderer
+            .read_bitmap_region(
+                &handle,
+                PixelRegion::for_whole_size(8, 8),
+                Box::new(move |bytes, stride| {
+                    for row in bytes.chunks(stride as usize).take(8) {
+                        assert_eq!(row[..32], expected.repeat(8));
+                    }
+                }),
+            )
+            .unwrap()
+            .unwrap();
+    }
+    assert_eq!(
+        first_writes.filter_cache_transfers, 0,
+        "first draw-local results were copied"
+    );
+    assert_eq!(first_writes.filter_cache_draw_copies, 0);
+    assert_eq!(first_writes.offscreen_cache_output_adoptions, 3);
+    assert_eq!(first_writes.cache_materialized_textures, 0);
+    assert_eq!(
+        metrics.snapshot().work.filter_cache_transfers,
+        1,
+        "second write preserves storage"
+    );
+}
+
+#[test]
+#[ignore = "requires a Vulkan adapter"]
+fn first_draw_local_filter_write_preserves_an_older_stage_packet() {
+    use ruffle_render::{
+        backend::BitmapCacheEntry,
+        bitmap::{PixelRegion, PixelSnapping},
+        filters::Filter,
+    };
+
+    let mut descriptors = gpu();
+    Arc::get_mut(&mut descriptors).unwrap().draw_filter_output = true;
+    let output = TextureTarget::new(&descriptors.device, (4, 2)).unwrap();
+    let mut renderer = WgpuRenderBackend::with_options(descriptors, output, false).unwrap();
+    let cache = renderer
+        .create_bitmap_cache(4.try_into().unwrap(), 2.try_into().unwrap())
+        .unwrap();
+    let stage = || {
+        let mut commands = CommandList::new();
+        commands.render_bitmap(
+            cache.clone(),
+            Default::default(),
+            false,
+            PixelSnapping::Never,
+            PixelRegion::for_whole_size(4, 2),
+        );
+        commands
+    };
+    let previous = renderer
+        .capture_stage_packet(Color::BLUE, stage(), vec![])
+        .unwrap();
+    renderer
+        .render_offscreen_caches(
+            vec![BitmapCacheEntry {
+                handle: cache.clone(),
+                commands: CommandList::new(),
+                clear: Color::RED,
+                filters: vec![Filter::BlurFilter(swf::BlurFilter {
+                    blur_x: swf::Fixed16::ONE,
+                    blur_y: swf::Fixed16::ONE,
+                    flags: swf::BlurFilterFlags::from_passes(1),
+                })],
+            }],
+            StageQuality::High,
+        )
+        .unwrap()
+        .unwrap();
+    assert!(renderer.prepare_frame().unwrap());
+    renderer.submit_stage_packet(previous).unwrap();
+    assert_eq!(
+        renderer.capture_frame().unwrap().unwrap().into_raw(),
+        [0, 0, 255, 255].repeat(8)
+    );
+    let current = renderer
+        .capture_stage_packet(Color::BLUE, stage(), vec![])
+        .unwrap();
+    assert!(renderer.prepare_frame().unwrap());
+    renderer.submit_stage_packet(current).unwrap();
+    assert_eq!(
+        renderer.capture_frame().unwrap().unwrap().into_raw(),
+        [255, 0, 0, 255].repeat(8)
+    );
+}
+
+fn draw_local_filter_peak(
+    writeback: crate::descriptors::FilterCacheWriteback,
+    adopt: bool,
+    clear_only: bool,
+) -> u64 {
+    use ruffle_render::{backend::BitmapCacheEntry, filters::Filter};
+    let mut descriptors = gpu();
+    let settings = Arc::get_mut(&mut descriptors).unwrap();
+    settings.draw_filter_output = adopt;
+    settings.filter_cache_writeback = writeback;
+    settings.compute_filters = false;
+    let output = TextureTarget::new(&descriptors.device, (8, 8)).unwrap();
+    let mut renderer = WgpuRenderBackend::with_options(descriptors.clone(), output, false).unwrap();
+    let handle = renderer
+        .create_bitmap_cache(512.try_into().unwrap(), 512.try_into().unwrap())
+        .unwrap();
+    let mut commands = CommandList::new();
+    if !clear_only {
+        rect(&mut commands, 3.0, 5.0, 100.0, 50.0, Color::BLUE);
+    }
+    let before = descriptors.runtime.stats().total_bytes;
+    renderer
+        .render_offscreen_caches(
+            vec![BitmapCacheEntry {
+                handle,
+                commands,
+                clear: Color::RED,
+                filters: vec![Filter::BlurFilter(swf::BlurFilter {
+                    blur_x: swf::Fixed16::from_f32(4.0),
+                    blur_y: swf::Fixed16::from_f32(4.0),
+                    flags: swf::BlurFilterFlags::from_passes(1),
+                })],
+            }],
+            if clear_only {
+                StageQuality::High
+            } else {
+                StageQuality::Low
+            },
+        )
+        .unwrap()
+        .unwrap();
+    descriptors.runtime.stats().peak_bytes - before
+}
+
+#[test]
+#[ignore = "requires a Vulkan adapter"]
+fn clear_only_draw_local_filter_keeps_the_single_sample_budget() {
+    use crate::descriptors::FilterCacheWriteback::Transfer;
+    let previous = draw_local_filter_peak(Transfer, false, true);
+    let adopted = draw_local_filter_peak(Transfer, true, true);
+    assert!(
+        adopted <= previous,
+        "clear peak {adopted} exceeds {previous}"
+    );
+}
+
+#[test]
+#[ignore = "requires a Vulkan adapter"]
+fn direct_blur_draw_local_filter_reuses_its_final_attachment() {
+    use crate::descriptors::FilterCacheWriteback::FilterOutput;
+    let previous = draw_local_filter_peak(FilterOutput, false, false);
+    let adopted = draw_local_filter_peak(FilterOutput, true, false);
+    assert!(
+        adopted <= previous,
+        "blur peak {adopted} exceeds {previous}"
+    );
+}
+
+#[test]
+#[ignore = "requires a Vulkan adapter"]
+fn nested_draw_local_filter_keeps_the_resolved_source_and_its_owner() {
+    use crate::{
+        bitmap_cache::CacheImage, descriptors::FilterCacheWriteback, gpu_runtime::ResourceKind,
+    };
+    use ruffle_render::{
+        backend::BitmapCacheEntry,
+        bitmap::{PixelRegion, PixelSnapping},
+        filters::Filter,
+    };
+    let mut descriptors = gpu();
+    let settings = Arc::get_mut(&mut descriptors).unwrap();
+    settings.draw_filter_output = true;
+    settings.filter_cache_writeback = FilterCacheWriteback::Transfer;
+    let output = TextureTarget::new(&descriptors.device, (8, 8)).unwrap();
+    let mut renderer = WgpuRenderBackend::with_options(descriptors.clone(), output, false).unwrap();
+    let mut fresh = || {
+        renderer
+            .create_bitmap_cache(8.try_into().unwrap(), 8.try_into().unwrap())
+            .unwrap()
+    };
+    let first = fresh();
+    let second = fresh();
+    let no_output = Filter::ConvolutionFilter(swf::ConvolutionFilter {
+        num_matrix_cols: 0,
+        num_matrix_rows: 0,
+        matrix: vec![],
+        divisor: 1.0,
+        bias: 0.0,
+        default_color: Color::TRANSPARENT,
+        flags: swf::ConvolutionFilterFlags::empty(),
+    });
+    let mut source = CommandList::new();
+    rect(&mut source, 4.0, 0.0, 4.0, 8.0, Color::RED);
+    let mut nested = CommandList::new();
+    nested.render_bitmap(
+        first.clone(),
+        Default::default(),
+        false,
+        PixelSnapping::Never,
+        PixelRegion::for_whole_size(8, 8),
+    );
+    let metrics = ruffle_render::profile::RenderMetrics::default();
+    let _scope = ruffle_render::profile::enter(Some(&metrics));
+    renderer
+        .render_offscreen_caches(
+            vec![
+                BitmapCacheEntry {
+                    handle: first.clone(),
+                    commands: source,
+                    clear: Color::BLUE,
+                    filters: vec![no_output.clone()],
+                },
+                BitmapCacheEntry {
+                    handle: second.clone(),
+                    commands: nested,
+                    clear: Color::TRANSPARENT,
+                    filters: vec![no_output],
+                },
+            ],
+            StageQuality::High,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(metrics.snapshot().work.offscreen_cache_output_adoptions, 2);
+    for handle in [first, second] {
+        renderer
+            .read_bitmap_region(
+                &handle,
+                PixelRegion::for_whole_size(8, 8),
+                Box::new(|bytes, stride| {
+                    for row in bytes.chunks(stride as usize).take(8) {
+                        assert_eq!(row[..16], [0, 0, 255, 255].repeat(4));
+                        assert_eq!(row[16..32], [255, 0, 0, 255].repeat(4));
+                    }
+                }),
+            )
+            .unwrap()
+            .unwrap();
+        let image = (&*handle.0 as &dyn std::any::Any)
+            .downcast_ref::<CacheImage>()
+            .unwrap();
+        let texture = image.resolve(&descriptors.device).unwrap();
+        let view = texture.texture.create_view(&Default::default()).unwrap();
+        let resources = descriptors.runtime.resources();
+        for (id, kind) in [
+            (texture.texture.lease().id(), ResourceKind::OffscreenTarget),
+            (
+                texture.view().unwrap().lease().id(),
+                ResourceKind::TextureView,
+            ),
+            (view.lease().id(), ResourceKind::TextureView),
+        ] {
+            let record = resources.iter().find(|r| r.id == id).unwrap();
+            assert_eq!(record.kind, kind);
+            assert_eq!(
+                record.owner, image.owner,
+                "texture and its views must have the same cache owner"
+            );
+        }
+        assert_eq!(descriptors.runtime.owner_bytes(image.owner), 8 * 8 * 4);
     }
 }
 
@@ -6189,6 +6667,37 @@ fn retained_bitmaps_share_one_reclaimer_and_keep_exact_lru_order() {
     assert!(leases[0].bitmap().is_some());
     drop(leases);
     assert_eq!(scheduler.bytes(ReclaimClass::Cache), 0);
+}
+
+#[test]
+#[ignore = "requires a Vulkan adapter"]
+fn bitmap_cache_profiles_materialized_textures_once_at_their_actual_size() {
+    use crate::bitmap_cache::CacheImage;
+    use ruffle_render::profile::{RenderMetrics, enter};
+
+    let descriptors = gpu();
+    let metrics = RenderMetrics::default();
+    let _scope = enter(Some(&metrics));
+    let small = CacheImage::new(32, 32, &descriptors.device, &Default::default()).unwrap();
+    let wide = CacheImage::new(33, 1, &descriptors.device, &Default::default()).unwrap();
+    let _unused = CacheImage::new(8, 8, &descriptors.device, &Default::default()).unwrap();
+    for image in [&small, &small, &wide] {
+        image.resolve(&descriptors.device).unwrap();
+    }
+    let work = metrics.snapshot().work;
+    for (key, expected) in [
+        ("cache_materialized_textures", 2),
+        ("cache_materialized_small_textures", 1),
+        ("cache_materialized_pixels", 32 * 32 + 33),
+    ] {
+        assert_eq!(
+            work.entries()
+                .find(|(name, _)| *name == key)
+                .map(|(_, n)| n),
+            Some(expected),
+            "{key}"
+        );
+    }
 }
 
 #[test]

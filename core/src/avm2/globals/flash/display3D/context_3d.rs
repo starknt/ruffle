@@ -915,7 +915,10 @@ pub fn dispose<'gc>(
         && list
             .as_dispatch_mut(activation.gc())
             .unwrap()
-            .has_event_listener(AvmString::new_utf8(activation.gc(), "context3DCreate"))
+            .has_event_listener(
+                AvmString::new_utf8(activation.gc(), "context3DCreate"),
+                activation.gc(),
+            )
     {
         let profile = context.with_context_3d(|ctx| ctx.profile());
         stage.set_requesting_context3d(activation.gc(), profile);

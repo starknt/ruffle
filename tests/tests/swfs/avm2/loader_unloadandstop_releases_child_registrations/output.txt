@@ -1,0 +1,8 @@
+none detached true listener false timer false
+stage detached true listener false timer false
+timer detached true listener false timer false
+both detached true listener false timer false
+unload detached true listener true timer true
+held detached true listener false timer false
+survived held,unload parent callbacks 1
+survived manual cleanup 0

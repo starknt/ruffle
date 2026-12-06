@@ -421,18 +421,49 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
             .as_ref()
             .filter(|_| offscreen_quality.is_none())
             .cloned();
+        let profile_tile_targets =
+            display.is_none() && self.filtered_tiles.is_some() && ruffle_render::profile::enabled();
         for entry in cache_entries {
             let prepared = crate::render_snapshot::PreparedSnapshot::capture(&entry.commands)?;
             // Only stage caches participate in redraw history and filtered tile reuse.
-            let cache = (&*entry.handle.0 as &dyn Any)
-                .downcast_ref::<crate::bitmap_cache::CacheImage>()
-                .filter(|_| offscreen_quality.is_none());
-            let texture = as_texture(&entry.handle, &self.descriptors.device)?;
+            let image =
+                (&*entry.handle.0 as &dyn Any).downcast_ref::<crate::bitmap_cache::CacheImage>();
+            let cache = image.filter(|_| offscreen_quality.is_none());
+            let first_output = if self.descriptors.draw_filter_output
+                && offscreen_quality.is_some()
+                && !entry.filters.is_empty()
+                // Direct filters can reuse the original attachment during the chain.
+                && self.descriptors.filter_cache_writeback
+                    != crate::descriptors::FilterCacheWriteback::FilterOutput
+                && let Some(image) = image
+            {
+                // A previously captured stage may still need the initial pixels.
+                self.preserve_stage_before_write(&entry.handle)?;
+                image
+                    .unwritten_size(self.descriptors.runtime.generation())
+                    .map(|size| (image, size))
+            } else {
+                None
+            };
+            let target_was_unmaterialized = profile_tile_targets
+                && cache.is_some_and(|cache| {
+                    !cache.is_resident_on(self.descriptors.runtime.generation())
+                });
+            let (texture, (width, height), format) = if let Some((_, size)) = first_output {
+                (None, size, wgpu::TextureFormat::Rgba8Unorm)
+            } else {
+                let target = as_texture(&entry.handle, &self.descriptors.device)?;
+                (
+                    Some(target),
+                    (target.texture.width(), target.texture.height()),
+                    target.texture.format(),
+                )
+            };
             let valid = ruffle_render::region::RenderRect {
                 x: 0,
                 y: 0,
-                width: texture.texture.width(),
-                height: texture.texture.height(),
+                width,
+                height,
             };
             let (dirty, history) = if let Some(cache) = cache {
                 cache.prepare_redraw(
@@ -454,7 +485,9 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
                 }
                 continue;
             };
-            self.preserve_read_before_write(&entry.handle)?;
+            if texture.is_some() {
+                self.preserve_read_before_write(&entry.handle)?;
+            }
             let tile = if display.is_none() && self.filtered_tiles.is_some() && cache.is_some() {
                 crate::filtered_tiles::Input::capture(
                     &prepared,
@@ -468,14 +501,23 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
             } else {
                 None
             };
-            if let (Some(tiles), Some(input)) = (&mut self.filtered_tiles, &tile) {
+            if let (Some(tiles), Some(input), Some(texture)) =
+                (&mut self.filtered_tiles, &tile, texture)
+            {
                 if let Some(id) = tiles.replay(
                     input,
                     &texture.texture,
                     self.active_frame.command_encoder.record(),
                 ) {
                     self.finish_bitmap_write(&entry.handle)?;
-                    ruffle_render::profile::work(|w| w.filtered_tile_hits += 1);
+                    ruffle_render::profile::work(|w| {
+                        w.filtered_tile_hits += 1;
+                        if target_was_unmaterialized {
+                            w.filtered_tile_hits_on_unmaterialized_targets += 1;
+                            w.filtered_tile_unmaterialized_target_pixels +=
+                                u64::from(valid.width) * u64::from(valid.height);
+                        }
+                    });
                     if let Some(cache) = cache {
                         cache
                             .tile_id
@@ -494,7 +536,7 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
                 quality,
                 input.width,
                 input.height,
-                texture.texture.format(),
+                format,
             )?
             .with_origin([input.x, input.y])
             .with_stage_options(
@@ -516,12 +558,11 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
                 } else {
                     0
                 };
-                Some(graph.graph.take_filter_chain(
-                    &entry.filters,
-                    input,
-                    texture.texture.format(),
-                    max_groups,
-                )?)
+                Some(
+                    graph
+                        .graph
+                        .take_filter_chain(&entry.filters, input, format, max_groups)?,
+                )
             };
             let commands = graph.into_commands()?;
             ruffle_render::profile::work(|w| {
@@ -537,6 +578,7 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
             let destination = if !partial
                 && self.descriptors.filter_cache_writeback
                     == crate::descriptors::FilterCacheWriteback::FilterOutput
+                && let Some(texture) = texture
                 && texture.texture.format() == wgpu::TextureFormat::Rgba8Unorm
                 && texture.texture.sample_count() == 1
                 && texture
@@ -557,10 +599,13 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
                     entry.filters.as_slice(),
                     [Filter::GlowFilter(_) | Filter::DropShadowFilter(_)]
                 );
-            let mode = if partial || separate_source {
-                RenderTargetMode::FreshWithColor(color)
-            } else {
+            let mode = if !partial
+                && !separate_source
+                && let Some(texture) = texture
+            {
                 RenderTargetMode::ExistingWithView(texture.view()?.clone(), color)
+            } else {
+                RenderTargetMode::FreshWithColor(color)
             };
             let mut scope = self
                 .profiler
@@ -593,6 +638,21 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
                 target = result;
                 filtered = true;
             }
+            let texture = if let Some(texture) = texture {
+                texture
+            } else {
+                let (image, _) = first_output.expect("unmaterialized draw-local cache");
+                let Some(result) = image.adopt_filter_output(target) else {
+                    drop(scope);
+                    self.finish_bitmap_write(&entry.handle)?;
+                    self.active_frame.maybe_flush(&self.descriptors)?;
+                    continue;
+                };
+                // Even a no-op filter drew its source into a temporary target.
+                target = result;
+                filtered = true;
+                as_texture(&entry.handle, &self.descriptors.device)?
+            };
             if partial {
                 scope.copy_texture_to_texture(
                     wgpu::TexelCopyTextureInfo {
@@ -776,7 +836,8 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
         self.profiler
             .end_frame(&self.active_frame.command_encoder.raw)
             .map_err(|error| self.descriptors.runtime.health().record(error.into()))?;
-        let (idle, peak, combined) = self.budget.stats();
+        let sample_time = self.decay_idle_pool.then(std::time::Instant::now);
+        let (idle, peak, combined) = self.budget.end_frame(sample_time);
         ruffle_render::profile::pool(idle, peak, combined);
         self.texture_pool.end_frame();
         self.offscreen_texture_pool.end_frame();

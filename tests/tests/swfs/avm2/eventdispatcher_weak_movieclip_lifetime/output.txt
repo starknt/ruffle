@@ -1,0 +1,9 @@
+detached callbacks before GC 32
+retained receivers held,strongFirst
+stage weak false false
+stage held true true
+callbacks after GC 2
+retained receivers strongFirst
+stage weak false false
+stage held false false
+callbacks after GC 1

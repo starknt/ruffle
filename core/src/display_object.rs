@@ -21,7 +21,7 @@ use ruffle_macros::{enum_trait_object, istr};
 use ruffle_render::perspective_projection::PerspectiveProjection;
 use ruffle_render::pixel_bender::PixelBenderShaderHandle;
 use ruffle_render::transform::{Transform, TransformStack};
-use std::cell::{Cell, Ref, RefCell, RefMut};
+use std::cell::{Cell, OnceCell, Ref, RefCell, RefMut};
 pub(crate) mod snapshot;
 #[cfg(test)]
 mod snapshot_tests;
@@ -56,6 +56,8 @@ mod avm2_button;
 mod bitmap;
 mod container;
 mod edit_text;
+#[cfg(test)]
+mod geometry_tests;
 mod graphic;
 mod interactive;
 mod loader_display;
@@ -236,6 +238,7 @@ impl BitmapCache {
         self.source_width = source_width;
         self.source_height = source_height;
         self.draw_offset = draw_offset;
+        let had_lease = self.retained.is_some();
         self.bitmap = self.bitmap();
         self.retained = None;
         if self
@@ -251,11 +254,31 @@ impl BitmapCache {
         {
             let handle = renderer.create_bitmap_cache(actual_width, actual_height);
             self.bitmap = match handle {
-                Ok(handle) => Some(BitmapInfo {
-                    width: actual_width.get(),
-                    height: actual_height.get(),
-                    handle,
-                }),
+                Ok(handle) => {
+                    let (width, height) = (actual_width.get(), actual_height.get());
+                    ruffle_render::profile::work(|work| {
+                        if self.bitmap.is_some() {
+                            work.cache_target_resized += 1;
+                        } else if had_lease {
+                            work.cache_target_lease_unavailable += 1;
+                        } else if let Some((_, old_width, old_height, old)) = &self.transient {
+                            if (width, height) != (*old_width, *old_height) {
+                                work.cache_target_resized += 1;
+                            } else if old.strong_count() == 0 {
+                                work.cache_target_expired += 1;
+                            } else {
+                                work.cache_target_still_live += 1;
+                            }
+                        } else {
+                            work.cache_target_fresh += 1;
+                        }
+                    });
+                    Some(BitmapInfo {
+                        width,
+                        height,
+                        handle,
+                    })
+                }
                 Err(error) => {
                     renderer.health().record(error.into_render_failure());
                     None
@@ -653,6 +676,68 @@ mod bitmap_cache_tests {
     }
 
     #[test]
+    fn bitmap_cache_profiles_why_a_new_target_was_needed() {
+        #[derive(Debug)]
+        struct Unavailable;
+        impl ruffle_render::backend::BitmapCacheLease for Unavailable {
+            fn bitmap(&self) -> Option<BitmapInfo> {
+                None
+            }
+        }
+
+        let metrics = ruffle_render::profile::RenderMetrics::default();
+        let _scope = ruffle_render::profile::enter(Some(&metrics));
+        let mut renderer = renderer(false);
+        let mut cache = BitmapCache::default();
+        let update = |cache: &mut BitmapCache, renderer: &mut dyn RenderBackend, size| {
+            cache.update(
+                renderer,
+                Matrix::IDENTITY,
+                size,
+                size,
+                size,
+                size,
+                Point::new(0, 0),
+                10,
+            );
+        };
+        update(&mut cache, &mut renderer, 8);
+        update(&mut cache, &mut renderer, 8);
+        update(&mut cache, &mut renderer, 12);
+        for frame in 1..=8 {
+            cache.retention.observe(frame, true);
+        }
+        let previous_frame = cache.bitmap().unwrap();
+        cache.finish_frame(&mut renderer);
+        cache.retention.observe(9, true);
+        update(&mut cache, &mut renderer, 12);
+        drop(previous_frame);
+        cache.finish_frame(&mut renderer);
+        cache.retention.observe(10, true);
+        update(&mut cache, &mut renderer, 12);
+        cache.clear();
+        cache.retained = Some(std::sync::Arc::new(Unavailable));
+        update(&mut cache, &mut renderer, 12);
+
+        let work = metrics.snapshot().work;
+        for reason in [
+            "cache_target_fresh",
+            "cache_target_resized",
+            "cache_target_expired",
+            "cache_target_still_live",
+            "cache_target_lease_unavailable",
+        ] {
+            assert_eq!(
+                work.entries()
+                    .find(|(key, _)| *key == reason)
+                    .map(|(_, n)| n),
+                Some(1),
+                "{reason}"
+            );
+        }
+    }
+
+    #[test]
     fn bitmap_cache_shader_replacement_invalidates_parent_even_when_mode_is_unchanged() {
         use ruffle_render::pixel_bender::{PixelBenderShader, PixelBenderShaderImpl};
         #[derive(Debug)]
@@ -819,7 +904,8 @@ pub struct DisplayObjectBase<'gc> {
     // (Split into several fields for easier access)
     matrix: Cell<Matrix>,
     color_transform: Cell<ColorTransform>,
-    perspective_projection: Cell<Option<PerspectiveProjection>>,
+    #[collect(require_static)]
+    geometry: OnceCell<Box<DisplayObjectGeometry>>,
     tz: Cell<f64>,
 
     // Cached transform properties `_xscale`, `_yscale`, `_rotation`.
@@ -855,10 +941,18 @@ pub struct DisplayObjectBase<'gc> {
 
     /// Bit flags for various display object properties.
     flags: Cell<DisplayObjectFlags>,
+}
+
+// Most display objects use only the 2D transform. Store geometry for these
+// optional Flash properties on first use, with independent state per instance.
+#[derive(Clone, Default)]
+struct DisplayObjectGeometry {
+    // Presence lives in DisplayObjectFlags, alongside the pending scroll flag.
+    perspective_projection: Cell<PerspectiveProjection>,
 
     /// The 'internal' scroll rect used for rendering and methods like 'localToGlobal'.
     /// This is updated from 'pre_render'
-    scroll_rect: Cell<Option<Rectangle<Twips>>>,
+    scroll_rect: Cell<Rectangle<Twips>>,
 
     /// The 'next' scroll rect, which we will copy to 'scroll_rect' from 'pre_render'.
     /// This is used by the ActionScript 'DisplayObject.scrollRect' getter, which sees
@@ -905,7 +999,7 @@ impl Default for DisplayObjectBase<'_> {
             clip_depth: Default::default(),
             matrix: Default::default(),
             color_transform: Default::default(),
-            perspective_projection: Default::default(),
+            geometry: Default::default(),
             tz: Cell::new(0.0),
             rotation: Cell::new(Degrees::from_radians(0.0)),
             scale_x: Cell::new(Percent::from_unit(1.0)),
@@ -918,9 +1012,6 @@ impl Default for DisplayObjectBase<'_> {
             blend_mode: Default::default(),
             opaque_background: Default::default(),
             flags: Cell::new(DisplayObjectFlags::VISIBLE),
-            scroll_rect: Cell::new(None),
-            next_scroll_rect: Default::default(),
-            scaling_grid: Default::default(),
         }
     }
 }
@@ -990,6 +1081,11 @@ impl<'gc> DisplayObjectBase<'gc> {
         let retained = retained | DisplayObjectFlags::ORPHAN_WORKLIST_OBSERVED;
         // Movie replacement keeps the existing filter and raster state.
         let retained = retained | DisplayObjectFlags::BITMAP_CACHE_ENABLED;
+        // The projection survives replacement. The previously rendered scroll
+        // stays visible to coordinate queries until the next pre_render.
+        let retained = retained
+            | DisplayObjectFlags::HAS_PERSPECTIVE_PROJECTION
+            | DisplayObjectFlags::RENDERED_SCROLL_RECT;
         let flags_to_keep = self.flags.get() & retained;
         self.flags.set(flags_to_keep | DisplayObjectFlags::VISIBLE);
     }
@@ -1024,7 +1120,7 @@ impl<'gc> DisplayObjectBase<'gc> {
                 Matrix::IDENTITY
             },
             color_transform: self.color_transform.get(),
-            perspective_projection: self.perspective_projection.get(),
+            perspective_projection: self.perspective_projection(),
             tz: self.tz.get(),
         }
     }
@@ -1033,11 +1129,21 @@ impl<'gc> DisplayObjectBase<'gc> {
         self.matrix.get()
     }
 
-    pub fn set_matrix(&self, matrix: Matrix) {
-        if self.matrix.get() != matrix {
+    fn write_matrix(&self, matrix: Matrix) {
+        let prior = self.matrix.get();
+        // Signed zero compares equal as a float, but survives some affine
+        // concatenations. A cached matrix must preserve those bits as well.
+        if prior != matrix
+            || [prior.a, prior.b, prior.c, prior.d].map(f32::to_bits)
+                != [matrix.a, matrix.b, matrix.c, matrix.d].map(f32::to_bits)
+        {
             self.invalidate_component(snapshot::Change::TRANSFORM);
         }
         self.matrix.set(matrix);
+    }
+
+    pub fn set_matrix(&self, matrix: Matrix) {
+        self.write_matrix(matrix);
         self.set_scale_rotation_cached(false);
     }
 
@@ -1052,19 +1158,63 @@ impl<'gc> DisplayObjectBase<'gc> {
         self.color_transform.set(color_transform);
     }
 
+    fn geometry_for_write(&self, needs_storage: bool) -> Option<&DisplayObjectGeometry> {
+        if needs_storage {
+            Some(self.geometry.get_or_init(Default::default))
+        } else {
+            self.geometry.get().map(Box::as_ref)
+        }
+    }
+
+    fn scaling_grid(&self) -> Rectangle<Twips> {
+        self.geometry
+            .get()
+            .map_or_else(Rectangle::default, |geometry| geometry.scaling_grid.get())
+    }
+
     pub fn perspective_projection(&self) -> Option<PerspectiveProjection> {
-        self.perspective_projection.get()
+        if !self.contains_flag(DisplayObjectFlags::HAS_PERSPECTIVE_PROJECTION) {
+            return None;
+        }
+        self.geometry
+            .get()
+            .map(|geometry| geometry.perspective_projection.get())
     }
 
     pub fn set_perspective_projection(
         &self,
         perspective_projection: Option<PerspectiveProjection>,
     ) -> bool {
-        if self.perspective_projection.get() != perspective_projection {
+        let changed = self.perspective_projection() != perspective_projection;
+        if changed {
             self.invalidate_component(snapshot::Change::TRANSFORM);
         }
-        let old = self.perspective_projection.replace(perspective_projection);
-        perspective_projection != old
+        if let Some(value) = perspective_projection {
+            self.geometry
+                .get_or_init(Default::default)
+                .perspective_projection
+                .set(value);
+        }
+        self.set_flag(
+            DisplayObjectFlags::HAS_PERSPECTIVE_PROJECTION,
+            perspective_projection.is_some(),
+        );
+        changed
+    }
+
+    fn commit_scroll_rect(&self) -> bool {
+        let enabled = self.has_scroll_rect();
+        let committed = self.contains_flag(DisplayObjectFlags::RENDERED_SCROLL_RECT);
+        let rect_changed = enabled && {
+            let geometry = self.geometry.get_or_init(Default::default);
+            let next = geometry.next_scroll_rect.get();
+            geometry.scroll_rect.replace(next) != next
+        };
+        if enabled == committed {
+            return rect_changed;
+        }
+        self.set_flag(DisplayObjectFlags::RENDERED_SCROLL_RECT, enabled);
+        true
     }
 
     fn x(&self) -> Twips {
@@ -1088,10 +1238,7 @@ impl<'gc> DisplayObjectBase<'gc> {
         let changed = matrix.tx != x || matrix.ty != y;
         matrix.tx = x;
         matrix.ty = y;
-        if self.matrix.get() != matrix {
-            self.invalidate_component(snapshot::Change::TRANSFORM);
-        }
-        self.matrix.set(matrix);
+        self.write_matrix(matrix);
         self.set_transformed_by_script(true);
         changed
     }
@@ -1182,10 +1329,7 @@ impl<'gc> DisplayObjectBase<'gc> {
         matrix.b = (scale_x * sin_x) as f32;
         matrix.c = (scale_y * -sin_y) as f32;
         matrix.d = (scale_y * cos_y) as f32;
-        if self.matrix.get() != matrix {
-            self.invalidate_component(snapshot::Change::TRANSFORM);
-        }
-        self.matrix.set(matrix);
+        self.write_matrix(matrix);
 
         changed
     }
@@ -1220,10 +1364,7 @@ impl<'gc> DisplayObjectBase<'gc> {
         let mut matrix = self.matrix.get();
         matrix.a = (cos * value.unit()) as f32;
         matrix.b = (sin * value.unit()) as f32;
-        if self.matrix.get() != matrix {
-            self.invalidate_component(snapshot::Change::TRANSFORM);
-        }
-        self.matrix.set(matrix);
+        self.write_matrix(matrix);
 
         changed
     }
@@ -1259,10 +1400,7 @@ impl<'gc> DisplayObjectBase<'gc> {
         let mut matrix = self.matrix.get();
         matrix.c = (-sin * value.unit()) as f32;
         matrix.d = (cos * value.unit()) as f32;
-        if self.matrix.get() != matrix {
-            self.invalidate_component(snapshot::Change::TRANSFORM);
-        }
-        self.matrix.set(matrix);
+        self.write_matrix(matrix);
 
         changed
     }
@@ -1789,12 +1927,12 @@ fn render_snapshot<'gc>(
         && options.apply_matrix
         && !context.is_offscreen
         && this.blend_mode() != ExtendedBlendMode::Shader
-        && base.scaling_grid.get() == Rectangle::default()
-        && (base.perspective_projection.get().is_none()
+        && base.scaling_grid() == Rectangle::default()
+        && (base.perspective_projection().is_none()
             || (matches!(this, DisplayObject::Stage(_))
-                && base.perspective_projection.get() == Some(Default::default()))
+                && base.perspective_projection() == Some(Default::default()))
             || (this.is_root()
-                && base.perspective_projection.get()
+                && base.perspective_projection()
                     == Some(PerspectiveProjection {
                         field_of_view: 55.0,
                         center: (
@@ -2564,22 +2702,26 @@ pub trait TDisplayObject<'gc>:
     #[no_dynamic]
     fn local_to_global_matrix_without_own_scroll_rect(self) -> Matrix {
         snapshot::bounds::world(self, || {
-            ruffle_render::profile::work(|w| w.world_matrix_builds += 1);
-            let mut node = self.parent();
-            let mut matrix = self.base().matrix();
-            while let Some(display_object) = node {
-                // We want to transform to Stage-local coordinates,
-                // so do *not* apply the Stage's matrix
-                if display_object.as_stage().is_some() {
-                    break;
+            let parent = self.parent();
+            let local = self.base().matrix();
+            snapshot::picking::world(parent, local, || {
+                ruffle_render::profile::work(|w| w.world_matrix_builds += 1);
+                let mut node = parent;
+                let mut matrix = local;
+                while let Some(display_object) = node {
+                    // We want to transform to Stage-local coordinates,
+                    // so do *not* apply the Stage's matrix
+                    if display_object.as_stage().is_some() {
+                        break;
+                    }
+                    if let Some(rect) = display_object.scroll_rect() {
+                        matrix = Matrix::translate(-rect.x_min, -rect.y_min) * matrix;
+                    }
+                    matrix = display_object.base().matrix() * matrix;
+                    node = display_object.parent();
                 }
-                if let Some(rect) = display_object.scroll_rect() {
-                    matrix = Matrix::translate(-rect.x_min, -rect.y_min) * matrix;
-                }
-                matrix = display_object.base().matrix() * matrix;
-                node = display_object.parent();
-            }
-            matrix
+                matrix
+            })
         })
     }
 
@@ -3132,18 +3274,34 @@ pub trait TDisplayObject<'gc>:
 
     #[no_dynamic]
     fn scroll_rect(self) -> Option<Rectangle<Twips>> {
-        self.base().scroll_rect.get()
+        let base = self.base();
+        if !base.contains_flag(DisplayObjectFlags::RENDERED_SCROLL_RECT) {
+            return None;
+        }
+        base.geometry
+            .get()
+            .map(|geometry| geometry.scroll_rect.get())
     }
 
     #[no_dynamic]
     fn next_scroll_rect(self) -> Rectangle<Twips> {
-        self.base().next_scroll_rect.get()
+        self.base()
+            .geometry
+            .get()
+            .map_or_else(Rectangle::default, |geometry| {
+                geometry.next_scroll_rect.get()
+            })
     }
 
     #[no_dynamic]
     fn set_next_scroll_rect(self, rectangle: Rectangle<Twips>) {
         self.base().invalidate_render();
-        self.base().next_scroll_rect.set(rectangle);
+        if let Some(geometry) = self
+            .base()
+            .geometry_for_write(rectangle != Rectangle::default())
+        {
+            geometry.next_scroll_rect.set(rectangle);
+        }
 
         // Scroll rect is natively handled by cacheAsBitmap - don't invalidate self, only parents
         if let Some(parent) = self.parent() {
@@ -3153,13 +3311,15 @@ pub trait TDisplayObject<'gc>:
 
     #[no_dynamic]
     fn scaling_grid(self) -> Rectangle<Twips> {
-        self.base().scaling_grid.get()
+        self.base().scaling_grid()
     }
 
     #[no_dynamic]
     fn set_scaling_grid(self, rect: Rectangle<Twips>) {
         self.base().invalidate_render();
-        self.base().scaling_grid.set(rect);
+        if let Some(geometry) = self.base().geometry_for_write(rect != Rectangle::default()) {
+            geometry.scaling_grid.set(rect);
+        }
     }
 
     #[no_dynamic]
@@ -3677,8 +3837,7 @@ pub trait TDisplayObject<'gc>:
         // Invisible children also participate in a parent's recorded block.
         this.snapshots.visited();
         this.clear_invalidate_flag();
-        let rect = this.has_scroll_rect().then(|| this.next_scroll_rect.get());
-        if this.scroll_rect.replace(rect) != rect {
+        if this.commit_scroll_rect() {
             // AS observes the previous scroll until pre_render commits the new one.
             this.snapshots.changed(snapshot::Change::TRANSFORM);
             let mut current: Option<DisplayObject<'gc>> = Some(self);
@@ -4329,6 +4488,10 @@ bitflags! {
         const BUTTON_STATE_ROOT = 1 << 22;
         /// Effective cacheAsBitmap, including filters, before the first cached draw.
         const BITMAP_CACHE_ENABLED = 1 << 24;
+        /// A projection was explicitly installed, including the default projection.
+        const HAS_PERSPECTIVE_PROJECTION = 1 << 25;
+        /// The last render committed a scroll rectangle, including an empty one.
+        const RENDERED_SCROLL_RECT = 1 << 26;
     }
 }
 
@@ -4550,6 +4713,14 @@ pub enum DisplayObjectWeak<'gc> {
 }
 
 impl<'gc> DisplayObjectWeak<'gc> {
+    pub(crate) fn is_dropped(self) -> bool {
+        match self {
+            Self::MovieClip(clip) => clip.is_dropped(),
+            Self::LoaderDisplay(loader) => loader.is_dropped(),
+            Self::Bitmap(bitmap) => bitmap.is_dropped(),
+        }
+    }
+
     pub fn as_ptr(&self) -> *const DisplayObjectPtr {
         match self {
             DisplayObjectWeak::MovieClip(mc) => mc.as_ptr(),

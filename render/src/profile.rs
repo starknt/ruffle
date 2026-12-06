@@ -24,6 +24,8 @@ macro_rules! work_counters {
 // `pass_pixels` sums color attachment areas per encoded pass (before scissor),
 // not shaded fragments. `snapshot_bytes` counts cumulative admissions, not
 // current resident bytes. `mask_passes` counts passes using stencil/alpha masks.
+// An unavailable bitmap-cache lease may have been denied admission or reclaimed.
+// Materializations count successful native texture-and-view creations.
 work_counters!(
     draw_calls,
     render_passes,
@@ -35,6 +37,8 @@ work_counters!(
     mouse_pick_mask_children,
     mouse_pick_mask_scans_skipped,
     mouse_pick_empty_rejections,
+    mouse_pick_world_hits,
+    mouse_pick_world_misses,
     bitmap_first_upload_bytes,
     bitmap_reupload_after_eviction_bytes,
     bitmap_cpu_update_bytes,
@@ -73,12 +77,17 @@ work_counters!(
     filter_kind_pixel_bender,
     filtered_tile_hits,
     filtered_tile_misses,
+    // Successful atlas replays whose destination had no native storage at entry.
+    filtered_tile_hits_on_unmaterialized_targets,
+    filtered_tile_unmaterialized_target_pixels,
     direct_bitmap_blends,
     blend_raster_hits,
     vulkan_pool_release_resets,
     vulkan_pool_freed_buffers,
     vulkan_pool_replacements,
     vulkan_pool_reserved_buffers,
+    vulkan_pool_allocated_buffers,
+    vulkan_pool_trimmed_buffers,
     offscreen_targets,
     offscreen_pixels,
     pass_pixels,
@@ -106,6 +115,19 @@ work_counters!(
     // VM recordings, followed by the stage backend's classification of encoded entries.
     cache_redraws,
     cache_encode_entries,
+    // Logical cache targets requested by the display list, classified at allocation.
+    cache_target_fresh,
+    cache_target_resized,
+    cache_target_expired,
+    cache_target_still_live,
+    cache_target_lease_unavailable,
+    // Native textures and their single-sample pixel area at first materialization.
+    cache_materialized_textures,
+    cache_materialized_small_textures,
+    cache_materialized_pixels,
+    // First writes that transferred an exclusive filter output into a draw-local cache.
+    offscreen_cache_output_adoptions,
+    offscreen_cache_adopted_pixels,
     cache_unchanged_skips,
     cache_partial_redraws,
     cache_full_redraws,

@@ -295,12 +295,12 @@ impl Filters {
         let mut premultiplied = false;
         let pass_count = plan.passes.len();
         for (index, pass) in plan.passes.into_iter().enumerate() {
-            let (PassKind::Filter { step, compute }, [output]) =
-                (pass.kind, pass.writes.as_slice())
-            else {
+            let writes = pass.writes(&plan.versions);
+            let reads = pass.reads(&plan.versions);
+            let (PassKind::Filter { step, compute }, [output]) = (pass.kind, writes) else {
                 return Err(invalid());
             };
-            if pass.reads.first() != Some(&version)
+            if reads.first() != Some(&version)
                 || pass.dependencies.iter().any(|&d| d >= plan.first + index)
             {
                 return Err(invalid());

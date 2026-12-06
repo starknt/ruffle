@@ -402,6 +402,14 @@ impl CommandTarget {
             .unwrap_or_else(|| self.frame_buffer.take_texture())
     }
 
+    pub(crate) fn owns_pooled_color(&self) -> bool {
+        let color = self
+            .resolve_buffer
+            .as_ref()
+            .map_or(&self.frame_buffer.texture, |buffer| &buffer.texture);
+        matches!(color, PoolOrArcTexture::Pool(_))
+    }
+
     pub fn globals(&self) -> &Globals {
         &self.globals
     }

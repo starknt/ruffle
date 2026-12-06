@@ -74,12 +74,25 @@ pub enum PassKind {
 #[derive(Clone, Debug)]
 pub struct Pass {
     pub kind: PassKind,
-    pub reads: Vec<Version>,
-    pub writes: Vec<Version>,
-    pub dependencies: Vec<usize>,
+    // Writes precede reads so an adjacent draw can append another input at
+    // the end of the graph without moving any earlier pass's versions.
+    write_start: usize,
+    read_start: usize,
+    end: usize,
+    pub dependencies: smallvec::SmallVec<[usize; 4]>,
     pub attachment: Option<Attachment>,
     pub bounds: RenderRect,
     pub submit_after: bool,
+}
+
+impl Pass {
+    pub fn reads<'a>(&self, versions: &'a [Version]) -> &'a [Version] {
+        &versions[self.read_start..self.end]
+    }
+
+    pub fn writes<'a>(&self, versions: &'a [Version]) -> &'a [Version] {
+        &versions[self.write_start..self.read_start]
+    }
 }
 
 /// Linear filter consumers of a rendered cache attachment. Dependency indices
@@ -88,6 +101,7 @@ pub struct FilterPasses {
     pub source: Version,
     pub first: usize,
     pub passes: Vec<Pass>,
+    pub versions: Vec<Version>,
 }
 #[derive(Clone, Debug)]
 pub struct Lifetime {
@@ -116,6 +130,7 @@ struct AccessState {
 #[derive(Clone, Debug, Default)]
 pub struct PassGraph {
     pub passes: Vec<Pass>,
+    pub versions: Vec<Version>,
     states: HashMap<GraphResource, AccessState>,
     textures: HashMap<GraphResource, TextureKey>,
     shape_inputs: HashMap<ResourceKey, Vec<ResourceVersion>>,
@@ -146,6 +161,7 @@ impl PassGraph {
         }
         let mut graph = Self {
             passes: Vec::new(),
+            versions: Vec::new(),
             states: HashMap::with_capacity_and_hasher(
                 snapshot.recipes.len().saturating_add(2),
                 Default::default(),
@@ -302,6 +318,7 @@ impl PassGraph {
         use ruffle_render::pixel_bender_support::{ImageInputTexture, PixelBenderShaderArgument};
 
         let first = self.passes.len();
+        let first_version = self.versions.len();
         let source = Version {
             resource: GraphResource::Output,
             version: self
@@ -366,10 +383,17 @@ impl PassGraph {
             )?;
             previous = next;
         }
+        let mut passes = self.passes.split_off(first);
+        for pass in &mut passes {
+            pass.write_start -= first_version;
+            pass.read_start -= first_version;
+            pass.end -= first_version;
+        }
         Ok(FilterPasses {
             source,
             first,
-            passes: self.passes.split_off(first),
+            passes,
+            versions: self.versions.split_off(first_version),
         })
     }
     fn append_draw(
@@ -390,6 +414,13 @@ impl PassGraph {
         }
         let index = self.passes.len() - 1;
         let previous = &mut self.passes[index];
+        debug_assert_eq!(previous.end, self.versions.len());
+        let written = self.versions[previous.write_start];
+        debug_assert_eq!(written.resource, attachment.resource);
+        let next_version = written
+            .version
+            .checked_add(1)
+            .ok_or_else(|| invalid("graph content version exhausted"))?;
         // Adjacent leaf draws only write this attachment. Their input
         // identities and versions are immutable across the run; preserve
         // all external dependencies and every draw's original order.
@@ -402,7 +433,7 @@ impl PassGraph {
                 continue;
             }
             state.readers.push(index);
-            previous.reads.push(Version {
+            self.versions.push(Version {
                 resource,
                 version: state.version,
             });
@@ -412,12 +443,9 @@ impl PassGraph {
                 previous.dependencies.insert(position, writer);
             }
         }
-        let state = self.states.get_mut(&attachment.resource).unwrap();
-        state.version = state
-            .version
-            .checked_add(1)
-            .ok_or_else(|| invalid("graph content version exhausted"))?;
-        previous.writes[0].version = state.version;
+        previous.end = self.versions.len();
+        self.states.get_mut(&attachment.resource).unwrap().version = next_version;
+        self.versions[previous.write_start].version = next_version;
         let x = previous.bounds.x.min(bounds.x);
         let y = previous.bounds.y.min(bounds.y);
         let right = previous
@@ -457,17 +485,34 @@ impl PassGraph {
         submit_after: bool,
     ) -> Result<usize, RenderFailure> {
         let index = self.passes.len();
-        let mut dependencies = smallvec::SmallVec::<[usize; 4]>::new();
+        let mut dependencies = smallvec::SmallVec::new();
         // Never material-sort independent Flash commands. The hazard edges are
         // recorded separately so later merging cannot erase a WAR or WAW edge.
         if index != 0 {
             dependencies.push(index - 1);
         }
-        let mut read_versions = Vec::new();
-        for &resource in reads {
-            if read_versions
+        let write_start = self.versions.len();
+        // Determine every output before mutating hazard state. A pass may
+        // read and overwrite the same resource, or fail on a later output.
+        for &resource in writes {
+            if self.versions[write_start..]
                 .iter()
-                .any(|v: &Version| v.resource == resource)
+                .any(|v| v.resource == resource)
+            {
+                continue;
+            }
+            let old_version = self.states.get(&resource).map_or(0, |s| s.version);
+            let Some(version) = old_version.checked_add(1) else {
+                self.versions.truncate(write_start);
+                return Err(invalid("graph content version exhausted"));
+            };
+            self.versions.push(Version { resource, version });
+        }
+        let read_start = self.versions.len();
+        for &resource in reads {
+            if self.versions[read_start..]
+                .iter()
+                .any(|v| v.resource == resource)
             {
                 continue;
             }
@@ -476,41 +521,28 @@ impl PassGraph {
                 dependencies.push(writer);
             }
             state.readers.push(index);
-            read_versions.push(Version {
+            self.versions.push(Version {
                 resource,
                 version: state.version,
             });
         }
-        let mut write_versions = Vec::new();
-        for &resource in writes {
-            if write_versions
-                .iter()
-                .any(|v: &Version| v.resource == resource)
-            {
-                continue;
-            }
-            let state = self.states.entry(resource).or_default();
+        for output in &self.versions[write_start..read_start] {
+            let state = self.states.entry(output.resource).or_default();
             if let Some(writer) = state.writer {
                 dependencies.push(writer);
             }
             dependencies.extend(state.readers.drain(..).filter(|reader| *reader != index));
-            state.version = state
-                .version
-                .checked_add(1)
-                .ok_or_else(|| invalid("graph content version exhausted"))?;
+            state.version = output.version;
             state.writer = Some(index);
-            write_versions.push(Version {
-                resource,
-                version: state.version,
-            });
         }
         dependencies.sort_unstable();
         dependencies.dedup();
         self.passes.push(Pass {
             kind,
-            reads: read_versions,
-            writes: write_versions,
-            dependencies: dependencies.into_vec(),
+            write_start,
+            read_start,
+            end: self.versions.len(),
+            dependencies,
             attachment,
             bounds,
             submit_after,
@@ -770,7 +802,11 @@ impl PassGraph {
         let mut slots = HashMap::default();
         let mut lives: Vec<Lifetime> = Vec::new();
         for (index, pass) in self.passes.iter().enumerate() {
-            for version in pass.reads.iter().chain(&pass.writes) {
+            for version in pass
+                .reads(&self.versions)
+                .iter()
+                .chain(pass.writes(&self.versions))
+            {
                 let slot = *slots.entry(version.resource).or_insert_with(|| {
                     let key = self.textures.get(&version.resource).copied();
                     lives.push(Lifetime {
@@ -846,6 +882,163 @@ mod tests {
     }
 
     #[test]
+    fn short_pass_dependencies_stay_inline_and_wide_dependencies_keep_all_writers() {
+        let mut graph = PassGraph::default();
+        let inputs = [0, 1, 2, 3, 4, 5].map(GraphResource::Temporary);
+        for input in inputs {
+            graph
+                .add(PassKind::Clear, &[], &[input], None, viewport(), false)
+                .unwrap();
+        }
+        let joined = graph
+            .add(PassKind::Readback, &inputs, &[], None, viewport(), false)
+            .unwrap();
+        assert_eq!(
+            graph.passes[joined].dependencies.as_slice(),
+            &[0, 1, 2, 3, 4, 5]
+        );
+        let short = &graph.passes[1].dependencies;
+        assert_eq!(short.as_slice(), &[0]);
+        assert!(
+            !short.spilled(),
+            "a single predecessor should be stored inline"
+        );
+    }
+
+    #[test]
+    fn deduplicated_pass_versions_share_contiguous_storage() {
+        let mut graph = PassGraph::default();
+        let a = GraphResource::Temporary(0);
+        let b = GraphResource::Temporary(1);
+        for _ in 0..32 {
+            graph
+                .add(
+                    PassKind::Clear,
+                    &[a, b, a],
+                    &[b, a, b],
+                    None,
+                    viewport(),
+                    false,
+                )
+                .unwrap();
+        }
+        let mut addresses = Vec::new();
+        for (i, pass) in graph.passes.iter().enumerate() {
+            let reads = pass.reads(&graph.versions);
+            let writes = pass.writes(&graph.versions);
+            assert_eq!(
+                reads,
+                [a, b].map(|resource| Version {
+                    resource,
+                    version: i as u64
+                })
+            );
+            assert_eq!(
+                writes,
+                [b, a].map(|resource| Version {
+                    resource,
+                    version: i as u64 + 1
+                })
+            );
+            addresses.extend(
+                reads
+                    .iter()
+                    .chain(writes)
+                    .map(|v| std::ptr::from_ref(v).addr()),
+            );
+        }
+        addresses.sort_unstable();
+        assert!(
+            addresses
+                .windows(2)
+                .all(|p| p[1] - p[0] == size_of::<Version>()),
+            "short resource version lists still allocate separately"
+        );
+    }
+
+    #[test]
+    fn a_rejected_version_cannot_publish_a_partial_write_or_reader() {
+        let mut graph = PassGraph::default();
+        let a = GraphResource::Temporary(0);
+        let exhausted = GraphResource::Temporary(1);
+        graph.states.entry(exhausted).or_default().version = u64::MAX;
+        assert!(
+            graph
+                .add(
+                    PassKind::Clear,
+                    &[a],
+                    &[a, exhausted],
+                    None,
+                    viewport(),
+                    false
+                )
+                .is_err()
+        );
+        assert!(graph.passes.is_empty());
+        let read = graph.readback(a, viewport()).unwrap();
+        assert_eq!(
+            graph.passes[read].reads(&graph.versions)[0].version,
+            0,
+            "rejected pass changed the resource"
+        );
+        assert!(graph.passes[read].dependencies.is_empty());
+    }
+
+    #[test]
+    fn appended_draw_inputs_keep_the_target_version_from_before_the_run() {
+        let resources = [2, 5, 7].map(|id| ResourceVersion {
+            key: ResourceKey::Recipe {
+                device: 1,
+                owner: crate::gpu_runtime::ResourceOwner::new(
+                    crate::gpu_runtime::OwnerKind::Scene,
+                    id,
+                ),
+            },
+            version: id + 10,
+        });
+        let snapshot = RenderSnapshot {
+            commands: [resources[0], resources[1], resources[0], resources[2]]
+                .map(|resource| SnapshotNode {
+                    command: SnapshotCommand::Shape {
+                        resource,
+                        transform: Default::default(),
+                    },
+                    region: RenderRegion::Full,
+                })
+                .into(),
+            recipes: resources
+                .into_iter()
+                .map(ResourceRecipe::Resident)
+                .collect(),
+        };
+        let mut graph =
+            PassGraph::compile(&snapshot, viewport(), 1, Load::Clear(Color::BLACK)).unwrap();
+        let read = graph.readback(GraphResource::Output, viewport()).unwrap();
+        assert_eq!(read, 2);
+        let draw = &graph.passes[1];
+        let (target, inputs) = draw.reads(&graph.versions).split_first().unwrap();
+        assert_eq!(
+            *target,
+            Version {
+                resource: GraphResource::Output,
+                version: 1
+            }
+        );
+        assert_eq!(
+            inputs,
+            resources.map(|r| Version {
+                resource: GraphResource::External(r.key),
+                version: r.version
+            })
+        );
+        assert_eq!(
+            draw.writes(&graph.versions),
+            graph.passes[read].reads(&graph.versions)
+        );
+        assert_eq!(draw.writes(&graph.versions)[0].version, 5);
+    }
+
+    #[test]
     fn filter_chain_reads_the_draw_and_each_previous_filtered_version_once() {
         use ruffle_render::filters::Filter;
         let snapshot = RenderSnapshot {
@@ -855,7 +1048,7 @@ mod tests {
         let mut graph =
             PassGraph::compile(&snapshot, viewport(), 4, Load::Clear(Color::BLACK)).unwrap();
         let draw_passes = graph.passes.len();
-        let drawn = graph.passes.last().unwrap().writes[0];
+        let drawn = graph.passes.last().unwrap().writes(&graph.versions)[0];
         let filters = [
             Filter::BlurFilter(swf::BlurFilter {
                 blur_x: swf::Fixed16::from_f32(5.0),
@@ -883,18 +1076,19 @@ mod tests {
             matches!(&plan.passes[1].kind, PassKind::Filter { step: FilterStep::Pointwise(r), compute: true } if *r == (1..3))
         );
         assert!(
-            graph.textures[&plan.passes[1].writes[0].resource]
+            graph.textures[&plan.passes[1].writes(&plan.versions)[0].resource]
                 .usage
                 .contains(wgpu::TextureUsages::STORAGE_BINDING)
         );
         let mut previous = drawn;
         for (index, pass) in plan.passes.iter().enumerate() {
-            assert_eq!(pass.reads, [previous]);
-            assert_eq!(pass.dependencies, [draw_passes + index - 1]);
-            assert_eq!(pass.writes.len(), 1);
-            assert_ne!(pass.writes[0].resource, previous.resource);
-            assert_eq!(graph.textures[&pass.writes[0].resource].samples, 1);
-            previous = pass.writes[0];
+            assert_eq!(pass.reads(&plan.versions), [previous]);
+            assert_eq!(pass.dependencies.as_slice(), &[draw_passes + index - 1]);
+            let writes = pass.writes(&plan.versions);
+            assert_eq!(writes.len(), 1);
+            assert_ne!(writes[0].resource, previous.resource);
+            assert_eq!(graph.textures[&writes[0].resource].samples, 1);
+            previous = writes[0];
         }
     }
 
@@ -967,7 +1161,7 @@ mod tests {
         let read = graph.readback(GraphResource::Output, viewport()).unwrap();
         assert!(graph.passes[read].dependencies.contains(&last_draw));
         // Clear + twelve ordered leaf draws + one opaque draw all write output.
-        assert_eq!(graph.passes[read].reads[0].version, 14);
+        assert_eq!(graph.passes[read].reads(&graph.versions)[0].version, 14);
         assert!(
             graph
                 .passes
@@ -1071,9 +1265,12 @@ mod tests {
             .unwrap();
         assert!(graph.passes[overwrite].dependencies.contains(&copy));
         assert!(graph.passes[overwrite].dependencies.contains(&read));
-        assert_eq!(graph.passes[copy].writes[0].version, 1);
-        assert_eq!(graph.passes[overwrite].writes[0].version, 2);
-        assert_eq!(graph.passes[read].reads[0].version, 1);
+        assert_eq!(graph.passes[copy].writes(&graph.versions)[0].version, 1);
+        assert_eq!(
+            graph.passes[overwrite].writes(&graph.versions)[0].version,
+            2
+        );
+        assert_eq!(graph.passes[read].reads(&graph.versions)[0].version, 1);
         let life = graph
             .lifetimes()
             .into_iter()

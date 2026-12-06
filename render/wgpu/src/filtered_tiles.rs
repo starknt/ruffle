@@ -10,9 +10,10 @@ use crate::{
 use lru::LruCache;
 use parking_lot::Mutex;
 use ruffle_render::{filters::Filter, quality::StageQuality};
+use smallvec::SmallVec;
 use std::{hash::BuildHasher, sync::Arc};
 
-const TILE: u32 = 32;
+pub(super) const TILE: u32 = 32;
 const PAGE_SIDE: u32 = 512;
 const COLUMNS: u32 = PAGE_SIDE / TILE;
 const SLOTS_PER_PAGE: usize = (COLUMNS * COLUMNS) as usize;
@@ -33,13 +34,19 @@ struct TileKey {
 }
 
 #[derive(PartialEq)]
-pub(super) struct Input {
+struct TileDraw {
     key: TileKey,
     command: SnapshotCommand,
-    filters: Vec<FilterKey>,
     clear: swf::Color,
     quality: StageQuality,
     samples: u32,
+}
+
+// A lookup needs at most three filters. Stored tiles keep only their actual
+// filter chain; the inline lookup capacity never increases an atlas slot.
+pub(super) struct Input<F = SmallVec<[FilterKey; MAX_FILTERS]>> {
+    draw: TileDraw,
+    filters: F,
 }
 
 impl Input {
@@ -74,22 +81,35 @@ impl Input {
         let filters = filters
             .iter()
             .map(FilterKey::capture)
-            .collect::<Option<Vec<_>>>()?;
+            .collect::<Option<SmallVec<_>>>()?;
         let m = transform.matrix;
         Some(Self {
-            key: TileKey {
-                resource,
-                linear: [m.a, m.b, m.c, m.d].map(f32::to_bits),
-                translation: [m.tx.get(), m.ty.get()],
-                size: [width, height],
-                filter_hash: fnv::FnvBuildHasher::default().hash_one(&filters),
+            draw: TileDraw {
+                key: TileKey {
+                    resource,
+                    linear: [m.a, m.b, m.c, m.d].map(f32::to_bits),
+                    translation: [m.tx.get(), m.ty.get()],
+                    size: [width, height],
+                    filter_hash: fnv::FnvBuildHasher::default().hash_one(&filters),
+                },
+                command: command.clone(),
+                clear,
+                quality,
+                samples,
             },
-            command: command.clone(),
             filters,
-            clear,
-            quality,
-            samples,
         })
+    }
+
+    fn into_stored(self) -> Input<Vec<FilterKey>> {
+        Input {
+            draw: self.draw,
+            filters: self.filters.into_vec(),
+        }
+    }
+
+    fn matches(&self, stored: &Input<Vec<FilterKey>>) -> bool {
+        self.draw == stored.draw && self.filters.as_slice() == stored.filters.as_slice()
     }
 }
 
@@ -108,7 +128,7 @@ impl Page {
         }
         let texture_bytes = u64::from(PAGE_SIDE) * u64::from(PAGE_SIDE) * 4;
         let metadata = SLOTS_PER_PAGE
-            * (size_of::<Input>()
+            * (size_of::<Input<Vec<FilterKey>>>()
                 + size_of::<TileKey>()
                 + MAX_FILTERS * size_of::<FilterKey>()
                 + 128);
@@ -140,7 +160,7 @@ impl Page {
 
 struct Atlas {
     pages: Vec<Page>,
-    slots: LruCache<TileKey, (Input, usize, u64)>,
+    slots: LruCache<TileKey, (Input<Vec<FilterKey>>, usize, u64)>,
     last_use: u64,
 }
 
@@ -200,8 +220,8 @@ impl FilteredTiles {
         self.draws += 1;
         let mut state = self.atlas.lock();
         let atlas = state.as_mut()?;
-        let (stored, slot, id) = atlas.slots.get(&input.key)?;
-        if stored != input {
+        let (stored, slot, id) = atlas.slots.get(&input.draw.key)?;
+        if !input.matches(stored) {
             return None;
         }
         self.hits += 1;
@@ -211,7 +231,7 @@ impl FilteredTiles {
             origin(*slot),
             destination,
             wgpu::Origin3d::ZERO,
-            input.key.size,
+            input.draw.key.size,
         );
         atlas.last_use = self.scheduler.tick();
         Some(*id)
@@ -224,13 +244,14 @@ impl FilteredTiles {
         device: &Device,
         encoder: &mut CommandEncoder,
     ) -> Result<Option<u64>, RenderFailure> {
+        let key = input.draw.key;
         let mut state = self.atlas.lock();
         if self.draws >= BUSY_DRAWS
             && !self.attempted_page
             && state.as_ref().is_none_or(|atlas| {
                 atlas.pages.len() < MAX_PAGES
                     && atlas.slots.len() == atlas.pages.len() * SLOTS_PER_PAGE
-                    && !atlas.slots.contains(&input.key)
+                    && !atlas.slots.contains(&key)
             })
         {
             self.attempted_page = true;
@@ -252,7 +273,7 @@ impl FilteredTiles {
         let Some(atlas) = state.as_mut() else {
             return Ok(None);
         };
-        let slot = if let Some((_, slot, _)) = atlas.slots.pop(&input.key) {
+        let slot = if let Some((_, slot, _)) = atlas.slots.pop(&key) {
             slot
         } else if atlas.slots.len() == atlas.pages.len() * SLOTS_PER_PAGE {
             atlas.slots.pop_lru().unwrap().1.1
@@ -265,14 +286,14 @@ impl FilteredTiles {
             wgpu::Origin3d::ZERO,
             &atlas.pages[slot / SLOTS_PER_PAGE].texture,
             origin(slot),
-            input.key.size,
+            key.size,
         );
         let id = self
             .scheduler
             .tick()
             .checked_add(1)
             .expect("tile identity exhausted");
-        atlas.slots.put(input.key, (input, slot, id));
+        atlas.slots.put(key, (input.into_stored(), slot, id));
         atlas.last_use = self.scheduler.tick();
         Ok(Some(id))
     }
@@ -284,6 +305,43 @@ fn origin(slot: usize) -> wgpu::Origin3d {
         y: (slot % SLOTS_PER_PAGE) as u32 / COLUMNS * TILE,
         z: 0,
     }
+}
+
+#[test]
+fn equal_tile_hashes_still_compare_the_entire_filter_chain() {
+    let resource = ResourceVersion {
+        key: crate::render_snapshot::ResourceKey::Recipe {
+            device: 1,
+            owner: Default::default(),
+        },
+        version: 1,
+    };
+    let query = |last_bias: f32| Input {
+        draw: TileDraw {
+            key: TileKey {
+                resource,
+                linear: [1.0f32.to_bits(), 0, 0, 1.0f32.to_bits()],
+                translation: [0, 0],
+                size: [16, 16],
+                filter_hash: 7,
+            },
+            command: SnapshotCommand::Shape {
+                resource,
+                transform: Default::default(),
+            },
+            clear: swf::Color::TRANSPARENT,
+            quality: StageQuality::High,
+            samples: 4,
+        },
+        filters: SmallVec::from_buf([0.0, 0.0, last_bias].map(|bias| {
+            let mut filter = swf::ColorMatrixFilter::default();
+            filter.matrix[4] = bias;
+            FilterKey::Matrix(filter)
+        })),
+    };
+    let stored = query(0.0).into_stored();
+    assert!(query(0.0).matches(&stored));
+    assert!(!query(128.0).matches(&stored));
 }
 
 fn copy(

@@ -50,6 +50,98 @@ fn rectangle(clip: MovieClip<'_>) {
 }
 
 #[test]
+fn siblings_with_the_same_transform_share_a_world_walk_only_while_current() {
+    with_tree(|root, ctx| {
+        use crate::display_object::snapshot::with_pick_transforms;
+        let parent = MovieClip::new(root.movie(), ctx.gc());
+        let first = MovieClip::new(root.movie(), ctx.gc());
+        let second = MovieClip::new(root.movie(), ctx.gc());
+        root.replace_at_depth(ctx, parent.into(), 1);
+        parent.replace_at_depth(ctx, first.into(), 1);
+        parent.replace_at_depth(ctx, second.into(), 2);
+        root.set_x(Twips::new(410));
+        first.set_x(Twips::new(13));
+        second.set_x(Twips::new(13));
+        let metrics = ruffle_render::profile::RenderMetrics::default();
+        let _profile = ruffle_render::profile::enter(Some(&metrics));
+        let builds = || metrics.snapshot().work.world_matrix_builds;
+        with_pick_transforms(true, || {
+            let reference = first.local_to_global_matrix_without_own_scroll_rect();
+            let before = builds();
+            assert_eq!(
+                second.local_to_global_matrix_without_own_scroll_rect(),
+                reference
+            );
+            assert_eq!(builds(), before, "siblings repeated the same ancestor walk");
+            root.set_x(Twips::new(900));
+            assert_eq!(
+                second.local_to_global_matrix_without_own_scroll_rect().tx,
+                Twips::new(913)
+            );
+            first.set_x(Twips::new(17));
+            assert_eq!(
+                first.local_to_global_matrix_without_own_scroll_rect().tx,
+                Twips::new(917)
+            );
+        });
+        let after = builds();
+        second.local_to_global_matrix_without_own_scroll_rect();
+        assert!(builds() > after);
+    });
+}
+
+#[test]
+fn a_nested_pick_can_move_a_child_and_change_the_ancestors_linear_bits() {
+    use crate::display_object::snapshot::with_pick_transforms;
+    with_tree(|root, ctx| {
+        let left = MovieClip::new(root.movie(), ctx.gc());
+        let mut right = MovieClip::new(root.movie(), ctx.gc());
+        let child = MovieClip::new(root.movie(), ctx.gc());
+        let twin = MovieClip::new(root.movie(), ctx.gc());
+        root.replace_at_depth(ctx, left.into(), 1);
+        root.replace_at_depth(ctx, right.into(), 2);
+        left.replace_at_depth(ctx, twin.into(), 1);
+        left.replace_at_depth(ctx, child.into(), 2);
+        rectangle(child);
+        right.set_x(Twips::new(400));
+        with_pick_transforms(true, || {
+            assert_pick(root, ctx, 100, child);
+            let before = child.local_to_global_matrix_without_own_scroll_rect();
+            with_pick_transforms(false, || {
+                right.insert_at_index(ctx, child.into(), 0);
+                assert_pick(root, ctx, 500, child);
+            });
+            assert_ne!(
+                child.local_to_global_matrix_without_own_scroll_rect(),
+                before
+            );
+            assert_eq!(
+                twin.local_to_global_matrix_without_own_scroll_rect(),
+                before
+            );
+            assert_pick(root, ctx, 500, child);
+
+            // Equal numeric coefficients may carry different zero signs through a chain.
+            let mut source = Matrix::IDENTITY;
+            source.c = -0.0;
+            source.d = -1.0;
+            child.set_matrix(source);
+            for c in [0.0, -0.0] {
+                right.set_matrix(Matrix {
+                    c,
+                    ..Matrix::IDENTITY
+                });
+                let exact = with_pick_transforms(false, || {
+                    child.local_to_global_matrix_without_own_scroll_rect()
+                });
+                let actual = child.local_to_global_matrix_without_own_scroll_rect();
+                assert_eq!(actual.c.to_bits(), exact.c.to_bits());
+            }
+        });
+    });
+}
+
+#[test]
 fn missing_drawings_do_not_repeat_descendant_bounds_walks() {
     with_tree(|root, context| {
         let mut parent = root;

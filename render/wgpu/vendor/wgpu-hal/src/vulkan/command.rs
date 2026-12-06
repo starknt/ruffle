@@ -122,7 +122,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
     unsafe fn begin_encoding(&mut self, label: crate::Label) -> Result<(), crate::DeviceError> {
         if self.free.is_empty() {
             if let Some(slot) = &mut self.trim_slot {
-                slot.checkout(&mut self.raw, &mut self.free);
+                slot.checkout(&mut self.raw, &mut self.free, Some(&self.device));
             }
         }
         if self.free.is_empty() {
@@ -138,6 +138,10 @@ impl crate::CommandEncoder for super::CommandEncoder {
                 None => unsafe { self.device.raw.allocate_command_buffers(&vk_info) },
             }
             .map_err(super::map_host_device_oom_err)?;
+            if let (Some(slot), Some(trim)) = (&mut self.trim_slot, &self.device.pool_trim) {
+                slot.allocated += cmd_buf_vec.len();
+                trim.record_allocation(cmd_buf_vec.len());
+            }
             self.free.extend(cmd_buf_vec);
         }
         let raw = self.free.pop().unwrap();
@@ -187,7 +191,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
     {
         self.temp.clear();
         if let Some(slot) = &mut self.trim_slot {
-            slot.checkout(&mut self.raw, &mut self.free);
+            slot.checkout(&mut self.raw, &mut self.free, None);
         }
         let available = self.free.len();
         self.free

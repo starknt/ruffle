@@ -1,0 +1,8 @@
+num_frames = 15
+gc_at = [3, 5, 9, 11]
+
+[[compilers]]
+type = "Asc"
+class = "Test"
+scripts = ["Test.as"]
+swf_version = 21

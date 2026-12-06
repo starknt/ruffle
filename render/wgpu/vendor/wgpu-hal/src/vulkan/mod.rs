@@ -1096,7 +1096,7 @@ pub struct CommandEncoder {
 impl Drop for CommandEncoder {
     fn drop(&mut self) {
         if let Some(slot) = &mut self.trim_slot {
-            slot.checkout(&mut self.raw, &mut self.free);
+            slot.checkout(&mut self.raw, &mut self.free, None);
         }
         // SAFETY:
         //

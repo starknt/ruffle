@@ -2,6 +2,11 @@
 
 #[cfg(test)]
 mod construction_cache_tests;
+#[cfg_attr(
+    not(feature = "compact_frame_scripts"),
+    path = "movie_clip/indexed_frame_scripts.rs"
+)]
+mod frame_scripts;
 #[cfg(test)]
 mod import_ownership_tests;
 #[cfg(test)]
@@ -73,6 +78,7 @@ use swf::{ClipEventFlag, DefineBitsLossless, FrameLabelData, TagCode, UTF_8};
 
 use super::BitmapClass;
 use super::interactive::Avm2MousePick;
+use frame_scripts::FrameScripts;
 
 type FrameNumber = u16;
 
@@ -155,6 +161,10 @@ impl fmt::Debug for MovieClip<'_> {
 pub struct MovieClipWeak<'gc>(GcWeak<'gc, MovieClipData<'gc>>);
 
 impl<'gc> MovieClipWeak<'gc> {
+    pub(super) fn is_dropped(self) -> bool {
+        self.0.is_dropped()
+    }
+
     pub fn upgrade(self, mc: &Mutation<'gc>) -> Option<MovieClip<'gc>> {
         self.0.upgrade(mc).map(MovieClip)
     }
@@ -221,10 +231,7 @@ impl MovieClipHandle {
         // A nested import belongs to every importing clip in its chain.
         let mut owner = Some(clip);
         while let Some(clip) = owner {
-            let mut reads = clip.0.pending_imports.take().into_vec();
-            reads.retain(|read| read.strong_count() != 0);
-            reads.push(Rc::downgrade(&abort));
-            clip.0.pending_imports.replace(reads.into_boxed_slice());
+            clip.0.pending_imports.track(&abort);
             owner = clip
                 .0
                 .shared
@@ -254,6 +261,32 @@ impl MovieClipHandle {
     }
 }
 
+/// Pending reads belong to the particular importing instance, even when
+/// several MovieClips use the same symbol. No borrow spans a callback.
+#[derive(Default)]
+struct PendingImports(Cell<Box<[Weak<AbortHandle>]>>);
+
+impl Clone for PendingImports {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl PendingImports {
+    fn track(&self, handle: &Rc<AbortHandle>) {
+        let mut reads = self.0.take().into_vec();
+        reads.retain(|read| read.strong_count() != 0);
+        reads.push(Rc::downgrade(handle));
+        self.0.set(reads.into_boxed_slice());
+    }
+
+    fn cancel(&self) {
+        for handle in self.0.take().iter().filter_map(Weak::upgrade) {
+            handle.abort();
+        }
+    }
+}
+
 #[derive(Clone, Collect, HasPrefixField)]
 #[collect(no_drop)]
 #[repr(C, align(8))]
@@ -263,7 +296,7 @@ pub struct MovieClipData<'gc> {
     shared: Lock<Gc<'gc, MovieClipShared<'gc>>>,
 
     #[collect(require_static)]
-    pending_imports: RefCell<Box<[Weak<AbortHandle>]>>,
+    pending_imports: PendingImports,
 
     tag_stream_pos: Cell<u64>,
 
@@ -325,7 +358,7 @@ pub struct MovieClipData<'gc> {
 #[collect(no_drop)]
 struct MovieClipDataMut<'gc> {
     container: ChildContainer<'gc>,
-    frame_scripts: Vec<Option<Avm2Object<'gc>>>,
+    frame_scripts: FrameScripts<'gc>,
     avm1_text_field_bindings: Vec<Avm1TextFieldBinding<'gc>>,
 }
 
@@ -336,7 +369,7 @@ impl<'gc> MovieClipData<'gc> {
             base: Default::default(),
             cell: RefLock::new(MovieClipDataMut {
                 container: ChildContainer::new(&movie),
-                frame_scripts: Vec::new(),
+                frame_scripts: FrameScripts::default(),
                 avm1_text_field_bindings: Vec::new(),
             }),
             shared: Lock::new(Gc::new(mc, shared)),
@@ -457,7 +490,6 @@ impl<'gc> MovieClip<'gc> {
 
     pub fn instantiate(self, mc: &Mutation<'gc>) -> Self {
         let instance = Self(Gc::new(mc, (*self.0).clone()));
-        instance.0.pending_imports.take();
         instance.base().set_construction_clean(false);
         instance
     }
@@ -756,15 +788,7 @@ impl<'gc> MovieClip<'gc> {
     }
 
     fn cancel_imports(self) {
-        for read in self
-            .0
-            .pending_imports
-            .take()
-            .iter()
-            .filter_map(Weak::upgrade)
-        {
-            read.abort();
-        }
+        self.0.pending_imports.cancel();
     }
 
     pub(crate) fn current_importer(self, uc: &UpdateContext<'gc>) -> Option<Self> {
@@ -1306,12 +1330,7 @@ impl<'gc> MovieClip<'gc> {
     }
 
     fn frame_script(self, frame: FrameNumber) -> Option<Avm2Object<'gc>> {
-        self.0
-            .cell
-            .borrow()
-            .frame_scripts
-            .get(frame as usize)
-            .and_then(|&v| v)
+        self.0.cell.borrow().frame_scripts.get(frame)
     }
 
     /// This sets the current preload frame of this MovieClipto a given number (resulting
@@ -2339,12 +2358,14 @@ impl<'gc> MovieClip<'gc> {
         let write = unlock!(Gc::write(context.gc(), self.0), MovieClipData, cell);
         let mut frame_scripts = RefMut::map(write.borrow_mut(), |r| &mut r.frame_scripts);
 
-        let index = frame_id as usize;
+        #[cfg(feature = "lifecycle_counts")]
+        let (old_slots, old_bytes, occupied) = (
+            frame_scripts.trace_slots(),
+            frame_scripts.backing_bytes(),
+            frame_scripts.get(frame_id).is_some(),
+        );
         if let Some(callable) = callable {
-            if frame_scripts.len() <= index {
-                frame_scripts.resize(index + 1, None);
-            }
-            frame_scripts[index] = Some(callable);
+            frame_scripts.insert(frame_id, callable);
             if frame_id == current_frame {
                 if *context.frame_phase == FramePhase::FrameScripts {
                     context.frame_script_cleanup_queue.push_back(self);
@@ -2355,8 +2376,36 @@ impl<'gc> MovieClip<'gc> {
                     self.set_has_pending_script(true);
                 }
             }
-        } else if frame_scripts.len() > index {
-            frame_scripts[index] = None;
+        } else {
+            frame_scripts.remove(frame_id);
+        }
+        #[cfg(feature = "lifecycle_counts")]
+        {
+            use ruffle_render::profile::lifecycle::{Count, add};
+            if callable.is_some() {
+                add(Count::FrameScriptSet, 1);
+                if old_slots == 0 {
+                    add(Count::FrameScriptFirstSet, 1);
+                    add(Count::FrameScriptFirstSpan, u64::from(frame_id) + 1);
+                }
+            } else if occupied {
+                add(Count::FrameScriptClear, 1);
+            }
+            // These are changes to the table at registration time. Destruction
+            // of a MovieClip is outside this measurement.
+            let bytes = frame_scripts.backing_bytes();
+            add(
+                Count::FrameScriptSlotsPruned,
+                old_slots.saturating_sub(frame_scripts.trace_slots()) as u64,
+            );
+            add(
+                Count::FrameScriptCapacityAddedBytes,
+                bytes.saturating_sub(old_bytes) as u64,
+            );
+            add(
+                Count::FrameScriptCapacityReleasedBytes,
+                old_bytes.saturating_sub(bytes) as u64,
+            );
         }
     }
 

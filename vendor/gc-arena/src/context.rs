@@ -154,6 +154,7 @@ pub(crate) enum Stop {
 }
 
 pub(crate) struct Context {
+    object_allocator: crate::ObjectAllocator,
     metrics: Metrics,
     phase: Phase,
     #[cfg(feature = "tracing")]
@@ -189,7 +190,7 @@ pub(crate) struct Context {
 
 impl Drop for Context {
     fn drop(&mut self) {
-        struct DropAll<'a>(&'a Metrics, Option<GcPtr>);
+        struct DropAll<'a>(&'a Context, Option<GcPtr>);
 
         impl<'a> Drop for DropAll<'a> {
             fn drop(&mut self) {
@@ -202,10 +203,10 @@ impl Drop for Context {
                         unsafe {
                             if header.is_live() {
                                 gc_ptr.drop_in_place();
-                                self.0.mark_gc_dropped(1);
+                                self.0.metrics.mark_gc_dropped(1);
                             }
-                            let bytes = gc_ptr.dealloc();
-                            self.0.mark_gc_freed(1, bytes);
+                            let bytes = gc_ptr.dealloc(self.0.object_allocator);
+                            self.0.metrics.mark_gc_freed(1, bytes);
                         }
                     }
                 }
@@ -213,14 +214,15 @@ impl Drop for Context {
         }
 
         let cx = PhaseGuard::enter(self, Some(Phase::Drop));
-        DropAll(&cx.metrics, cx.all.get());
+        DropAll(&cx, cx.all.get());
     }
 }
 
 impl Context {
-    pub(crate) unsafe fn new() -> Context {
+    pub(crate) unsafe fn new(object_allocator: crate::ObjectAllocator) -> Context {
         let metrics = Metrics::new();
         Context {
+            object_allocator,
             phase: Phase::Sleep,
             #[cfg(feature = "tracing")]
             phase_span: PhaseGuard::span_for(&metrics, Phase::Sleep),
@@ -371,7 +373,7 @@ impl Context {
 
     #[inline]
     fn allocate<'gc, T: Collect<'gc>>(&self, t: T) -> GcPtr<T> {
-        let (gc_ptr, bytes) = GcPtr::alloc(t);
+        let (gc_ptr, bytes) = GcPtr::alloc(t, self.object_allocator);
 
         let header = gc_ptr.header();
         header.set_next(self.all.get());
@@ -379,8 +381,11 @@ impl Context {
         header.set_needs_trace(T::NEEDS_TRACE);
 
         self.all.set(Some(gc_ptr.erase()));
-        if self.phase == Phase::Sweep && self.sweep_prev.get().is_none() {
-            self.sweep_prev.set(self.all.get());
+        if self.phase == Phase::Sweep {
+            self.metrics.mark_sweep_allocation(bytes);
+            if self.sweep_prev.get().is_none() {
+                self.sweep_prev.set(self.all.get());
+            }
         }
 
         self.metrics.mark_gc_allocated(1, bytes);
@@ -661,7 +666,7 @@ impl Context {
                         sweep.drop_in_place();
                         self.metrics.mark_gc_dropped(1);
                     }
-                    let bytes = sweep.dealloc();
+                    let bytes = sweep.dealloc(self.object_allocator);
                     self.metrics.mark_gc_freed(1, bytes);
                 }
             }

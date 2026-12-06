@@ -92,6 +92,7 @@ pub struct Budget<'gc> {
     used: Rc<Cell<usize>>,
     limit: usize,
     clock: u64,
+    retired_tables: u64,
 }
 
 impl Default for Budget<'_> {
@@ -101,6 +102,7 @@ impl Default for Budget<'_> {
             used: Rc::new(Cell::new(0)),
             limit: 8 * 1024 * 1024,
             clock: 0,
+            retired_tables: 0,
         }
     }
 }
@@ -165,14 +167,24 @@ impl<'gc> Budget<'gc> {
         self.touch(table);
         true
     }
+    pub(crate) fn retired_tables(&self) -> u64 {
+        self.retired_tables
+    }
+    pub(crate) fn prune_dropped_tables(&mut self) {
+        let before = self.tables.len();
+        self.tables.retain(|table| !table.is_dropped());
+        if before != self.tables.len() {
+            self.retired_tables += (before - self.tables.len()) as u64;
+            if self.tables.capacity() > self.tables.len().saturating_mul(2) {
+                self.tables.shrink_to_fit();
+            }
+        }
+    }
     fn make_room(&mut self, bytes: usize, mc: &Mutation<'gc>) -> bool {
         if bytes > self.limit {
             return false;
         }
-        self.tables.retain(|w| w.upgrade(mc).is_some());
-        if self.tables.capacity() > self.tables.len().saturating_mul(2) {
-            self.tables.shrink_to_fit();
-        }
+        self.prune_dropped_tables();
         while self.used.get() + bytes > self.limit {
             let oldest = self
                 .tables
@@ -216,6 +228,60 @@ impl Drop for Counters {
 mod tests {
     use super::*;
     use gc_arena::{Arena, Rootable};
+    #[test]
+    fn quiet_retention_telemetry_distinguishes_an_encountered_loader_stub() {
+        let owner = crate::PlayerBuilder::new()
+            .with_movie(crate::tag_utils::SwfMovieData::empty(10, None))
+            .build();
+        let mut player = owner.lock().unwrap();
+        assert_eq!(
+            player.gc_pacing_observation()["unloadAndStopObserved"].as_bool(),
+            Some(false),
+            "retention telemetry must distinguish missing from an unused Loader API"
+        );
+        player.mutate_with_update_context(|ctx| {
+            ctx.stub_tracker.encounter(&crate::stub::Stub::Avm2Method {
+                class: "flash.display.Loader".into(),
+                method: "unloadAndStop".into(),
+                specifics: None,
+            });
+        });
+        assert_eq!(
+            player.gc_pacing_observation()["unloadAndStopObserved"].as_bool(),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn quiet_method_cache_drops_weak_tables_without_another_lookup() {
+        let owner = crate::PlayerBuilder::new()
+            .with_movie(crate::tag_utils::SwfMovieData::empty(10, None))
+            .build();
+        let mut player = owner.lock().unwrap();
+        player.mutate_with_update_context(|ctx| {
+            let mc = ctx.gc();
+            for _ in 0..512 {
+                ctx.avm2.pic_budget.new_table(4, mc).unwrap();
+            }
+            assert!(ctx.avm2.pic_budget.tables.len() >= 512);
+        });
+        for _ in 0..3 {
+            player.request_full_gc();
+            player.update(|_| {});
+        }
+        player.mutate_with_update_context(|ctx| {
+            let tables = &ctx.avm2.pic_budget.tables;
+            assert!(
+                tables.iter().all(|w| !w.is_dropped()),
+                "quiet method cache still pins dropped tables"
+            );
+            assert!(
+                tables.capacity() <= tables.len().max(2) * 2,
+                "quiet method cache kept its peak registry capacity"
+            );
+        });
+    }
+
     #[test]
     fn dead_table_registry_does_not_keep_its_peak_capacity() {
         let mut arena = Arena::<Rootable![(Budget<'_>, Vec<Gc<'_, Table<'_>>>)]>::new(|mc| {

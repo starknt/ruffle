@@ -25,9 +25,11 @@ use crate::tag_utils::SwfMovie;
 use crate::{PlayerMode, PlayerRuntime};
 
 use fnv::FnvHashMap;
+use gc_arena::collect::Trace;
 use gc_arena::lock::GcRefLock;
 use gc_arena::{Collect, Gc, Mutation};
 use ruffle_wstr::WStr;
+use std::cell::RefCell;
 use swf::DoAbc2Flag;
 use swf::avm2::read::Reader;
 use swf::error::AbcParseError;
@@ -118,6 +120,32 @@ use self::scope::Scope;
 const BROADCAST_WHITELIST: [&[u8]; 4] =
     [b"enterFrame", b"exitFrame", b"frameConstructed", b"render"];
 
+#[derive(Default)]
+struct BroadcastListeners<'gc> {
+    buckets: RefCell<FnvHashMap<AvmString<'gc>, Vec<WeakObject<'gc>>>>,
+}
+
+// SAFETY: Every surviving name and weak target is traced. During collection
+// we only remove edges to dropped objects. Registration uses exclusive access.
+unsafe impl<'gc> Collect<'gc> for BroadcastListeners<'gc> {
+    fn trace<C: Trace<'gc>>(&self, cc: &mut C) {
+        self.buckets.borrow_mut().retain(|name, targets| {
+            targets.retain(|target| {
+                if target.is_dropped() {
+                    return false;
+                }
+                cc.trace(target);
+                true
+            });
+            if targets.is_empty() {
+                return false;
+            }
+            cc.trace(name);
+            true
+        });
+    }
+}
+
 /// The state of an AVM2 interpreter.
 #[derive(Collect)]
 #[collect(no_drop)]
@@ -179,7 +207,7 @@ pub struct Avm2<'gc> {
     /// Certain types of events are "broadcast events" that are emitted on all
     /// constructed objects in order of their creation, whether or not they are
     /// currently present on the display list. This list keeps track of that.
-    broadcast_list: FnvHashMap<AvmString<'gc>, Vec<WeakObject<'gc>>>,
+    broadcast_list: BroadcastListeners<'gc>,
 
     alias_to_class_map: FnvHashMap<AvmString<'gc>, ClassObject<'gc>>,
     class_to_alias_map: FnvHashMap<Class<'gc>, AvmString<'gc>>,
@@ -396,7 +424,13 @@ impl<'gc> Avm2<'gc> {
             return;
         }
 
-        let bucket = context.avm2.broadcast_list.entry(event_name).or_default();
+        let bucket = context
+            .avm2
+            .broadcast_list
+            .buckets
+            .get_mut()
+            .entry(event_name)
+            .or_default();
 
         for entry in bucket.iter() {
             // Note: comparing pointers is correct because GcWeak keeps its allocation alive,
@@ -411,10 +445,11 @@ impl<'gc> Avm2<'gc> {
 
     /// Returns whether a broadcast bucket currently contains any registered object.
     ///
-    /// The check deliberately keeps dead weak references conservative. The normal
-    /// dispatch path will clean those entries while preserving its existing order.
+    /// A just-collected target can remain until the next broadcast or GC trace.
     pub fn has_broadcast_listeners(&self, event_name: &[u8]) -> bool {
         self.broadcast_list
+            .buckets
+            .borrow()
             .iter()
             .any(|(name, bucket)| name.as_wstr() == event_name && !bucket.is_empty())
     }
@@ -441,7 +476,13 @@ impl<'gc> Avm2<'gc> {
             return;
         }
 
-        let Some(bucket) = context.avm2.broadcast_list.get(&event_name) else {
+        let Some(bucket) = context
+            .avm2
+            .broadcast_list
+            .buckets
+            .get_mut()
+            .get(&event_name)
+        else {
             return;
         };
         let el_length = bucket.len();
@@ -450,6 +491,8 @@ impl<'gc> Avm2<'gc> {
             let object = context
                 .avm2
                 .broadcast_list
+                .buckets
+                .get_mut()
                 .get(&event_name)
                 .unwrap()
                 .get(i)
@@ -467,6 +510,8 @@ impl<'gc> Avm2<'gc> {
         context
             .avm2
             .broadcast_list
+            .buckets
+            .get_mut()
             .entry(event_name)
             .or_default()
             .retain(|x| x.upgrade(context.gc_context).is_some());
@@ -744,6 +789,37 @@ mod tests {
     use crate::tag_utils::SwfMovieData;
 
     #[test]
+    fn idle_render_broadcast_releases_dead_weak_targets() {
+        use crate::avm2::object::ScriptObject;
+        use crate::string::AvmString;
+
+        let session = PlayerBuilder::new()
+            .with_movie(SwfMovieData::empty(10, None))
+            .build();
+        let mut player = session.lock().unwrap();
+        player.mutate_with_update_context(|ctx| {
+            let name = AvmString::new_utf8(ctx.gc(), "render");
+            for _ in 0..128 {
+                let object = ScriptObject::new_object(ctx);
+                Avm2::register_broadcast_listener(ctx, object, name);
+            }
+            assert!(ctx.avm2.has_broadcast_listeners(b"render"));
+        });
+        // A stage can stay valid indefinitely without broadcasting RENDER.
+        for _ in 0..3 {
+            player.request_full_gc();
+            player.update(|_| {});
+        }
+        player.mutate_with_update_context(|ctx| {
+            assert!(
+                !ctx.avm2.has_broadcast_listeners(b"render"),
+                "an idle RENDER registry still retains collected targets"
+            );
+            assert!(ctx.avm2.broadcast_list.buckets.borrow().is_empty());
+        });
+    }
+
+    #[test]
     fn empty_broadcast_does_not_materialize_a_listener_bucket() {
         let player = PlayerBuilder::new()
             .with_movie(SwfMovieData::empty(10, None))
@@ -756,7 +832,7 @@ mod tests {
                 let event = EventObject::bare_default_event(context, "frameConstructed");
                 let display_object = context.avm2.classes().display_object;
                 Avm2::broadcast_event(context, event, display_object);
-                assert!(context.avm2.broadcast_list.is_empty());
+                assert!(context.avm2.broadcast_list.buckets.borrow().is_empty());
             });
     }
 }

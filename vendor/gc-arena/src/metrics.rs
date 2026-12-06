@@ -178,6 +178,10 @@ pub struct CompletedCycle {
     pub number: u64,
     pub objects: usize,
     pub bytes: usize,
+    /// Layout bytes of blocks allocated after the sweep cursor was established.
+    pub allocated_during_sweep_bytes: usize,
+    /// The new blocks raised the debt carried into the next cycle.
+    pub sweep_wakeup_adjusted: bool,
     /// Surviving entries actually visited during the sweep, including weak entries.
     pub remembered: usize,
     pub allocated: usize,
@@ -188,6 +192,7 @@ pub struct CompletedCycle {
 struct MetricsInner {
     last_completed: Cell<CompletedCycle>,
     pacing: Cell<Pacing>,
+    sweep_wakeup: Cell<bool>,
 
     total_gcs: Cell<usize>,
     total_gc_bytes: Cell<usize>,
@@ -197,6 +202,7 @@ struct MetricsInner {
 
     // Statistics for `Gc` allocations and deallocations that happen during a GC cycle.
     allocated_gcs: Cell<usize>,
+    allocated_during_sweep_bytes: Cell<usize>,
     dropped_gcs: Cell<usize>,
     freed_gcs: Cell<usize>,
 
@@ -233,6 +239,12 @@ impl Metrics {
     #[inline]
     pub fn set_pacing(&self, pacing: Pacing) {
         self.0.pacing.set(pacing);
+    }
+
+    /// Count blocks allocated during an incremental sweep toward the next
+    /// sleep allowance. Takes effect when that sweep finishes. Off by default.
+    pub fn set_sweep_wakeup(&self, enabled: bool) {
+        self.0.sweep_wakeup.set(enabled);
     }
 
     /// Returns the current number of `Gc`s allocated that have not yet been freed.
@@ -295,27 +307,37 @@ impl Metrics {
     }
 
     pub(crate) fn finish_cycle(&self, reset_debt: bool) {
-        self.0.last_completed.set(CompletedCycle {
-            number: self.0.last_completed.get().number.saturating_add(1),
-            objects: self.total_gc_count(),
-            bytes: self.total_gc_bytes(),
-            allocated: self.0.allocated_gcs.get(),
-            remembered: self.0.remembered_gcs.get(),
-            freed: self.0.freed_gcs.get(),
-        });
-        let pacing = self.0.pacing.get();
-        let remembered_count = self.0.remembered_gcs.get();
-        let wakeup_amount =
-            (remembered_count as f64 * pacing.sleep_factor).max(pacing.min_sleep as f64);
-
-        let artificial_debt = if reset_debt {
+        let objects = self.total_gc_count();
+        let remembered = self.0.remembered_gcs.get();
+        let inherited = if reset_debt {
             0.0
         } else {
             self.allocation_debt()
         };
+        // New blocks sit ahead of the sweep cursor. They can already have
+        // contributed to inherited debt, so charge only the excess.
+        let sweep_allocations = (objects - remembered) as f64;
+        let adjusted = self.0.sweep_wakeup.get() && !reset_debt && sweep_allocations > inherited;
+        let carried = if adjusted {
+            sweep_allocations
+        } else {
+            inherited
+        };
+        self.0.last_completed.set(CompletedCycle {
+            number: self.0.last_completed.get().number.saturating_add(1),
+            objects,
+            bytes: self.total_gc_bytes(),
+            allocated_during_sweep_bytes: self.0.allocated_during_sweep_bytes.replace(0),
+            sweep_wakeup_adjusted: adjusted,
+            allocated: self.0.allocated_gcs.get(),
+            remembered,
+            freed: self.0.freed_gcs.get(),
+        });
+        let pacing = self.0.pacing.get();
+        let wakeup_amount = (remembered as f64 * pacing.sleep_factor).max(pacing.min_sleep as f64);
 
         self.0.wakeup_amount.set(wakeup_amount);
-        self.0.artificial_debt.set(artificial_debt);
+        self.0.artificial_debt.set(carried);
 
         self.0.allocated_gcs.set(0);
         self.0.dropped_gcs.set(0);
@@ -323,6 +345,13 @@ impl Metrics {
         self.0.marked_gcs.set(0);
         self.0.traced_gcs.set(0);
         self.0.remembered_gcs.set(0);
+    }
+
+    #[inline(always)]
+    pub(crate) fn mark_sweep_allocation(&self, bytes: usize) {
+        self.0
+            .allocated_during_sweep_bytes
+            .update(|total| total + bytes);
     }
 
     #[inline(always)]

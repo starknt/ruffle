@@ -7,16 +7,26 @@
 use crate::avm1::ExecutionReason;
 use crate::avm1::{Activation, ActivationIdentifier, Object as Avm1Object, Value as Avm1Value};
 use crate::avm2::error::make_null_or_undefined_error;
-use crate::avm2::object::FunctionObject as Avm2FunctionObject;
+use crate::avm2::object::{
+    DispatchObject, DispatchObjectWeak, FunctionObject as Avm2FunctionObject,
+};
 use crate::avm2::{
     Activation as Avm2Activation, Avm2, Error as Avm2Error, FunctionArgs, Value as Avm2Value,
 };
 use crate::context::UpdateContext;
 use crate::display_object::{DisplayObject, TDisplayObject};
 use crate::string::AvmString;
-use gc_arena::Collect;
+use gc_arena::{Collect, Gc, Mutation};
 use ruffle_common::duration::FloatDuration;
 use std::collections::{BinaryHeap, binary_heap::PeekMut};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Collect)]
+#[collect(no_drop)]
+pub(crate) struct TimerClock {
+    pub wall: bool,
+    pub mixed: bool,
+    pub has_weak: bool,
+}
 
 /// Manages the collection of timers.
 #[derive(Collect)]
@@ -35,6 +45,7 @@ pub struct Timers<'gc> {
     updating_wall: bool,
     mixed: std::collections::HashSet<i32>,
     reclassify: std::collections::HashMap<i32, bool>,
+    weak_clocks: std::collections::HashMap<i32, (DispatchObjectWeak<'gc>, TimerClock)>,
 }
 
 impl<'gc> Timers<'gc> {
@@ -267,16 +278,69 @@ impl<'gc> Timers<'gc> {
     pub fn has_mixed(&self) -> bool {
         !self.mixed.is_empty()
     }
-    pub fn classify(&mut self, id: i32, wall: bool, mixed: bool) {
+    pub(crate) fn classify_dispatcher(
+        &mut self,
+        dispatcher: DispatchObject<'gc>,
+        mc: &Mutation<'gc>,
+    ) {
+        let Some((id, clock)) = dispatcher.dispatch().active_timer_clock(mc) else {
+            return;
+        };
         if !self.timer_exists(id) {
             return;
         }
-        if mixed {
+        if clock.has_weak {
+            self.weak_clocks
+                .insert(id, (DispatchObjectWeak(Gc::downgrade(dispatcher.0)), clock));
+        } else {
+            self.remove_weak_clock(id);
+        }
+        self.set_clock(id, clock);
+    }
+
+    fn set_clock(&mut self, id: i32, clock: TimerClock) {
+        if clock.mixed {
             self.mixed.insert(id);
         } else {
             self.mixed.remove(&id);
         }
-        self.reclassify.insert(id, wall);
+        self.reclassify.insert(id, clock.wall);
+    }
+
+    /// Weak listeners can expire without an explicit removeEventListener call.
+    pub(crate) fn refresh_weak_clocks(&mut self, mc: &Mutation<'gc>) {
+        if self.weak_clocks.is_empty() {
+            return;
+        }
+        let mut changes = smallvec::SmallVec::<[(i32, TimerClock); 4]>::new();
+        self.weak_clocks.retain(|id, (weak, previous)| {
+            let current = weak
+                .0
+                .upgrade(mc)
+                .and_then(|ptr| DispatchObject(ptr).dispatch().active_timer_clock(mc));
+            let Some((_, clock)) = current.filter(|(bound_id, _)| bound_id == id) else {
+                self.mixed.remove(id);
+                self.reclassify.remove(id);
+                return false;
+            };
+            if (previous.wall, previous.mixed) != (clock.wall, clock.mixed) {
+                changes.push((*id, clock));
+            }
+            *previous = clock;
+            clock.has_weak
+        });
+        if self.weak_clocks.is_empty() {
+            self.weak_clocks.shrink_to_fit();
+        }
+        for (id, clock) in changes {
+            self.set_clock(id, clock);
+        }
+    }
+
+    fn remove_weak_clock(&mut self, id: i32) {
+        if self.weak_clocks.remove(&id).is_some() && self.weak_clocks.is_empty() {
+            self.weak_clocks.shrink_to_fit();
+        }
     }
     fn apply_clock_changes(&mut self) {
         for (id, wall) in self.reclassify.drain() {
@@ -329,6 +393,7 @@ impl<'gc> Timers<'gc> {
             updating_wall: false,
             mixed: Default::default(),
             reclassify: Default::default(),
+            weak_clocks: Default::default(),
         }
     }
 
@@ -395,6 +460,7 @@ impl<'gc> Timers<'gc> {
 
     /// Removes a timer.
     pub fn remove(&mut self, id: i32) -> bool {
+        self.remove_weak_clock(id);
         self.mixed.remove(&id);
         self.reclassify.remove(&id);
         let old = self.num_timers();
@@ -404,6 +470,7 @@ impl<'gc> Timers<'gc> {
     }
 
     pub fn remove_all(&mut self) {
+        self.weak_clocks = Default::default();
         self.timers.clear();
         self.other_timers.clear();
         self.reclassify.clear();
@@ -450,6 +517,7 @@ impl<'gc> Timers<'gc> {
 
     fn pop(&mut self) -> Option<Timer<'gc>> {
         let t = self.timers.pop()?;
+        self.remove_weak_clock(t.id);
         self.mixed.remove(&t.id);
         self.reclassify.remove(&t.id);
         Some(t)

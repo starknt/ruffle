@@ -677,6 +677,7 @@ impl GpuRuntime {
         Ok(ResourceReservation {
             runtime: self.clone(),
             id: Some(id),
+            kind,
         })
     }
 
@@ -956,6 +957,7 @@ impl Ledger {
 pub struct ResourceReservation {
     runtime: GpuRuntime,
     id: Option<ResourceId>,
+    kind: ResourceKind,
 }
 
 impl ResourceReservation {
@@ -978,12 +980,24 @@ impl ResourceReservation {
         let id = self
             .id
             .ok_or_else(|| failure(RenderFailureKind::Internal, "reservation already consumed"))?;
-        let (transient_bytes, staging_bytes, upload_page) = {
+        let (bytes, transient_bytes, staging_bytes, upload_page) = {
             let mut ledger = self.runtime.0.ledger();
             ledger.transition(id, ResourceState::Active);
+            // A pooled texture may now belong to a bitmap cache. Attribute new
+            // views to its current owner while committing under the same lock.
+            let texture_owner = if self.kind == ResourceKind::TextureView {
+                dependencies
+                    .first()
+                    .map(|parent| ledger.records[&parent.id()].owner)
+            } else {
+                None
+            };
             let record = ledger.records.get_mut(&id).ok_or_else(|| {
                 failure(RenderFailureKind::Internal, "missing resource reservation")
             })?;
+            if let Some(owner) = texture_owner {
+                record.owner = owner;
+            }
             record.dependencies = dependencies.iter().map(ResourceLease::id).collect();
             let transient = if matches!(
                 record.kind,
@@ -997,6 +1011,7 @@ impl ResourceReservation {
                 0
             };
             (
+                record.bytes,
                 transient,
                 if record.kind == ResourceKind::StagingBuffer {
                     record.bytes
@@ -1013,6 +1028,7 @@ impl ResourceReservation {
         Ok(ResourceLease(Arc::new(Allocation {
             runtime: self.runtime.clone(),
             id,
+            bytes,
             transient_bytes,
             staging_bytes,
             upload_page,
@@ -1033,6 +1049,7 @@ impl Drop for ResourceReservation {
 struct Allocation {
     runtime: GpuRuntime,
     id: ResourceId,
+    bytes: u64,
     transient_bytes: u64,
     staging_bytes: u64,
     upload_page: bool,
@@ -1102,6 +1119,19 @@ impl Drop for UnsubmittedUse {
 }
 
 impl ResourceLease {
+    /// Attribute an exclusive checkout to its new owner without changing the
+    /// allocation's physical kind, submission history or transient byte charge.
+    pub(crate) fn transfer_owner(&self, owner: ResourceOwner) {
+        self.0
+            .runtime
+            .0
+            .ledger()
+            .records
+            .get_mut(&self.id())
+            .expect("live resource lease")
+            .owner = owner;
+    }
+
     pub(crate) fn note_mesh_use(&self, symbol: Option<ruffle_memory::SymbolId>) {
         let mut ledger = self.0.runtime.0.ledger();
         let record = &ledger.records[&self.id()];
@@ -1158,18 +1188,38 @@ impl ResourceLease {
     }
     /// Conservative cache-retention weight, not a second storage charge.
     pub(crate) fn retained_storage_bytes(&self) -> u64 {
-        let mut pending = vec![self];
-        let mut ids = std::collections::HashSet::new();
-        while let Some(lease) = pending.pop() {
-            if ids.insert(lease.id()) {
-                pending.extend(lease.dependencies());
+        if self.dependencies().is_empty() {
+            return self.0.bytes;
+        }
+        // Size and dependencies are fixed at commit. Walk the live leases directly.
+        // Most material bindings and their parent textures fit in the inline list.
+        let mut resources = smallvec::SmallVec::<[&ResourceLease; 16]>::new();
+        resources.push(self);
+        let mut ids = None;
+        let mut bytes = 0;
+        let mut next = 0;
+        while let Some(&lease) = resources.get(next) {
+            bytes += lease.0.bytes;
+            next += 1;
+            for dependency in lease.dependencies() {
+                let id = dependency.id();
+                let unseen = if resources.spilled() {
+                    ids.get_or_insert_with(|| {
+                        resources
+                            .iter()
+                            .map(|r| r.id())
+                            .collect::<fnv::FnvHashSet<_>>()
+                    })
+                    .insert(id)
+                } else {
+                    !resources.iter().any(|r| r.id() == id)
+                };
+                if unseen {
+                    resources.push(dependency);
+                }
             }
         }
-        let ledger = self.0.runtime.0.ledger();
-        ids.into_iter()
-            .filter_map(|id| ledger.records.get(&id))
-            .map(|record| record.bytes)
-            .sum()
+        bytes
     }
     pub(crate) fn dependencies(&self) -> &[ResourceLease] {
         &self.0._dependencies

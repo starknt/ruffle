@@ -80,8 +80,11 @@ itertools = "0.14.0"
 rayon = { workspace = true }
 
 [features]
+gc_object_allocator = ["gc-arena/object-allocator"]
 # Anonymous lifecycle traversal diagnostics; no default instrumentation.
 lifecycle_counts = ["ruffle_render/lifecycle_counts"]
+# Compact storage for sparse timeline callbacks, for native playback comparisons.
+compact_frame_scripts = []
 default = []
 lzma = ["lzma-rs", "swf/lzma"]
 avm_debug = []

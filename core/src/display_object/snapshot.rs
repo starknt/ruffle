@@ -2,7 +2,9 @@
 //! entries and the player keeps only weak references for accounting/eviction.
 pub(super) mod bounds;
 pub(super) mod children;
+pub(super) mod picking;
 pub(super) mod stencil;
+pub(crate) use picking::with_pick_transforms;
 use ruffle_render::{commands::CommandList, quality::StageQuality, transform::Transform};
 use std::{
     cell::{Cell, RefCell},

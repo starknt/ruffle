@@ -104,22 +104,83 @@ impl CacheImage {
                             | wgpu::TextureUsages::RENDER_ATTACHMENT,
                         view_formats: &[],
                     })?;
-            Ok(Texture {
-                _allocation: ruffle_render::profile::GpuBitmap::new(
-                    u64::from(self.width) * u64::from(self.height) * 4,
-                ),
-                view: Default::default(),
-                texture,
-                batch_source: Default::default(),
-                repeating_linear: Default::default(),
-                repeating_nearest: Default::default(),
-                clamped_linear: Default::default(),
-                clamped_nearest: Default::default(),
-                access: Default::default(),
-                _lifetime: None,
-                version: Default::default(),
-            })
+            let pixels = u64::from(self.width) * u64::from(self.height);
+            ruffle_render::profile::work(|work| {
+                work.cache_materialized_textures += 1;
+                work.cache_materialized_pixels += pixels;
+                if self.width <= crate::filtered_tiles::TILE
+                    && self.height <= crate::filtered_tiles::TILE
+                {
+                    work.cache_materialized_small_textures += 1;
+                }
+            });
+            Ok(self.bitmap(texture, Default::default()))
         })
+    }
+    fn bitmap(
+        &self,
+        texture: crate::gpu_resources::Texture,
+        view: once_cell::sync::OnceCell<crate::gpu_resources::TextureView>,
+    ) -> Texture {
+        Texture {
+            _allocation: ruffle_render::profile::GpuBitmap::new(
+                u64::from(self.width) * u64::from(self.height) * 4,
+            ),
+            texture,
+            view,
+            batch_source: Default::default(),
+            repeating_linear: Default::default(),
+            repeating_nearest: Default::default(),
+            clamped_linear: Default::default(),
+            clamped_nearest: Default::default(),
+            access: Default::default(),
+            _lifetime: None,
+            version: Default::default(),
+        }
+    }
+
+    pub(super) fn unwritten_size(&self, device: u64) -> Option<(u32, u32)> {
+        (self.device_generation == device && self.resident.get().is_none())
+            .then_some((self.width, self.height))
+    }
+
+    /// A first full write may keep the result of the last pass. Transfer the
+    /// checkout itself so a later user of the pool cannot overwrite these pixels.
+    /// If a source read resolved this handle first, keep its identity and copy normally.
+    pub(super) fn adopt_filter_output(
+        &self,
+        target: crate::surface::target::CommandTarget,
+    ) -> Option<crate::surface::target::CommandTarget> {
+        use crate::surface::target::PoolOrArcTexture;
+        let texture = target.color_texture();
+        let usage = wgpu::TextureUsages::TEXTURE_BINDING
+            | wgpu::TextureUsages::COPY_SRC
+            | wgpu::TextureUsages::COPY_DST
+            | wgpu::TextureUsages::RENDER_ATTACHMENT;
+        if !target.owns_pooled_color()
+            || texture.width() != self.width
+            || texture.height() != self.height
+            || texture.format() != wgpu::TextureFormat::Rgba8Unorm
+            || texture.sample_count() != 1
+            || !texture.usage().contains(usage)
+        {
+            return Some(target);
+        }
+        let mut target = Some(target);
+        self.resident.get_or_init(|| {
+            let PoolOrArcTexture::Pool(entry) = target.take().unwrap().take_color_texture() else {
+                unreachable!("checked exclusive color attachment")
+            };
+            let (texture, view) = entry.into_owned();
+            texture.lease().transfer_owner(self.owner);
+            view.lease().transfer_owner(self.owner);
+            ruffle_render::profile::work(|w| {
+                w.offscreen_cache_output_adoptions += 1;
+                w.offscreen_cache_adopted_pixels += u64::from(self.width) * u64::from(self.height);
+            });
+            self.bitmap(texture, view.into())
+        });
+        target
     }
     pub fn is_resident_on(&self, device: u64) -> bool {
         self.device_generation == device && self.resident.get().is_some()

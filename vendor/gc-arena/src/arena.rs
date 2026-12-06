@@ -2,6 +2,7 @@ use alloc::boxed::Box;
 use core::marker::PhantomData;
 
 use crate::{
+    ObjectAllocator,
     collect::Collect,
     context::{Context, Finalization, Mutation, Phase, RunUntil, Stop},
     metrics::Metrics,
@@ -133,18 +134,17 @@ where
     where
         F: for<'gc> FnOnce(&'gc Mutation<'gc>) -> Root<'gc, R>,
     {
-        unsafe {
-            let context = Box::new(Context::new());
-            // Note - we cast the `&Mutation` to a `'static` lifetime here,
-            // instead of transmuting the root type returned by `f`. Transmuting the root
-            // type is allowed in nightly versions of rust
-            // (see https://github.com/rust-lang/rust/pull/101520#issuecomment-1252016235)
-            // but is not yet stable. Casting the `&Mutation` is completely invisible
-            // to the callback `f` (since it needs to handle an arbitrary lifetime),
-            // and lets us stay compatible with older versions of Rust
-            let mc: &'static Mutation<'_> = &*(context.mutation_context() as *const _);
-            let root: Root<'static, R> = f(mc);
-            Arena { context, root }
+        Self::new_in(ObjectAllocator::default(), f)
+    }
+
+    /// Create an arena with a fixed backing allocator for its GC objects.
+    pub fn new_in<F>(allocator: ObjectAllocator, f: F) -> Arena<R>
+    where
+        F: for<'gc> FnOnce(&'gc Mutation<'gc>) -> Root<'gc, R>,
+    {
+        match Self::try_new_in(allocator, |mc| Ok::<_, core::convert::Infallible>(f(mc))) {
+            Ok(arena) => arena,
+            Err(never) => match never {},
         }
     }
 
@@ -153,8 +153,24 @@ where
     where
         F: for<'gc> FnOnce(&'gc Mutation<'gc>) -> Result<Root<'gc, R>, E>,
     {
+        Self::try_new_in(ObjectAllocator::default(), f)
+    }
+
+    /// Create an arena with a fallible root constructor and a fixed backing.
+    /// If the constructor fails, its allocations are released by that backing.
+    pub fn try_new_in<F, E>(allocator: ObjectAllocator, f: F) -> Result<Arena<R>, E>
+    where
+        F: for<'gc> FnOnce(&'gc Mutation<'gc>) -> Result<Root<'gc, R>, E>,
+    {
         unsafe {
-            let context = Box::new(Context::new());
+            let context = Box::new(Context::new(allocator));
+            // Note - we cast the `&Mutation` to a `'static` lifetime here,
+            // instead of transmuting the root type returned by `f`. Transmuting the root
+            // type is allowed in nightly versions of rust
+            // (see https://github.com/rust-lang/rust/pull/101520#issuecomment-1252016235)
+            // but is not yet stable. Casting the `&Mutation` is completely invisible
+            // to the callback `f` (since it needs to handle an arbitrary lifetime),
+            // and lets us stay compatible with older versions of Rust
             let mc: &'static Mutation<'_> = &*(context.mutation_context() as *const _);
             let root: Root<'static, R> = f(mc)?;
             Ok(Arena { context, root })
@@ -312,9 +328,20 @@ where
 
     /// Pay existing sweep debt in a short host idle interval. Never starts
     /// marking or another cycle. Check for a wake between individual destructors.
-    pub fn pay_sweep_debt_until(&mut self, mut expired: impl FnMut() -> bool) -> bool {
+    pub fn pay_sweep_debt_until(&mut self, expired: impl FnMut() -> bool) -> bool {
+        self.sweep_until_inner(RunUntil::PayDebt, expired)
+    }
+
+    /// Advance an existing sweep in spare time, even if allocation has stopped.
+    /// Returns false outside sweeping or if the deadline has already elapsed.
+    /// Checks the deadline between objects and stops at the end of this cycle.
+    pub fn sweep_until(&mut self, expired: impl FnMut() -> bool) -> bool {
+        self.sweep_until_inner(RunUntil::Stop, expired)
+    }
+
+    fn sweep_until_inner(&mut self, run: RunUntil, mut expired: impl FnMut() -> bool) -> bool {
         if self.collection_phase() != CollectionPhase::Sweeping
-            || self.metrics().allocation_debt() <= 0.0
+            || (run == RunUntil::PayDebt && self.metrics().allocation_debt() <= 0.0)
             || expired()
         {
             return false;
@@ -322,12 +349,8 @@ where
         // SAFETY: self.root is the root of this context and the exclusive borrow
         // prevents mutation for the duration of these complete sweep steps.
         unsafe {
-            self.context.do_collection_until(
-                &self.root,
-                RunUntil::PayDebt,
-                Stop::FinishCycle,
-                expired,
-            );
+            self.context
+                .do_collection_until(&self.root, run, Stop::FinishCycle, expired);
         }
         true
     }
@@ -461,7 +484,7 @@ where
     F: for<'gc> FnOnce(&'gc Mutation<'gc>) -> R,
 {
     unsafe {
-        let context = Context::new();
+        let context = Context::new(ObjectAllocator::default());
         f(context.mutation_context())
     }
 }
