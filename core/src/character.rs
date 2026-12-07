@@ -9,6 +9,7 @@ use crate::font::Font;
 use gc_arena::barrier::unlock;
 use gc_arena::lock::Lock;
 use gc_arena::{Collect, Gc, Mutation};
+use ruffle_common::tag_utils::{BitmapPayload, SwfMovieData};
 use ruffle_render::backend::RenderBackend;
 use ruffle_render::bitmap::{Bitmap as RenderBitmap, BitmapHandle, BitmapSize};
 use ruffle_render::error::Error as RenderError;
@@ -95,15 +96,33 @@ impl<'gc> BitmapCharacter<'gc> {
 #[derive(Clone, Debug)]
 pub enum CompressedBitmap {
     Jpeg {
-        data: Vec<u8>,
-        alpha: Option<Vec<u8>>,
+        data: BitmapPayload,
+        alpha: Option<BitmapPayload>,
         width: u32,
         height: u32,
     },
-    Lossless(DefineBitsLossless<'static>),
+    Lossless {
+        version: u8,
+        id: u16,
+        format: swf::BitmapFormat,
+        width: u16,
+        height: u16,
+        data: BitmapPayload,
+    },
 }
 
 impl CompressedBitmap {
+    pub(crate) fn lossless(movie: &SwfMovieData, tag: DefineBitsLossless<'_>) -> Self {
+        Self::Lossless {
+            version: tag.version,
+            id: tag.id,
+            format: tag.format,
+            width: tag.width,
+            height: tag.height,
+            data: movie.bitmap_payload(tag.data),
+        }
+    }
+
     pub(crate) fn shared_key(&self) -> ruffle_memory::ContentId {
         use ruffle_memory::ContentId;
         match self {
@@ -120,19 +139,26 @@ impl CompressedBitmap {
                 data,
                 alpha.as_deref().unwrap_or_default(),
             ]),
-            Self::Lossless(tag) => {
-                let format = match tag.format {
+            Self::Lossless {
+                version,
+                format,
+                width,
+                height,
+                data,
+                ..
+            } => {
+                let format = match *format {
                     swf::BitmapFormat::ColorMap8 { num_colors } => [3, num_colors],
                     swf::BitmapFormat::Rgb15 => [4, 0],
                     swf::BitmapFormat::Rgb32 => [5, 0],
                 };
                 ContentId::from_parts(&[
                     b"lossless",
-                    &[tag.version],
+                    &[*version],
                     &format,
-                    &tag.width.to_le_bytes(),
-                    &tag.height.to_le_bytes(),
-                    &tag.data,
+                    &width.to_le_bytes(),
+                    &height.to_le_bytes(),
+                    data,
                 ])
             }
         }
@@ -141,12 +167,9 @@ impl CompressedBitmap {
     pub(crate) fn capacity(&self) -> usize {
         match self {
             Self::Jpeg { data, alpha, .. } => {
-                data.capacity() + alpha.as_ref().map_or(0, Vec::capacity)
+                data.heap_capacity() + alpha.as_ref().map_or(0, BitmapPayload::heap_capacity)
             }
-            Self::Lossless(tag) => match &tag.data {
-                std::borrow::Cow::Owned(bytes) => bytes.capacity(),
-                std::borrow::Cow::Borrowed(_) => 0,
-            },
+            Self::Lossless { data, .. } => data.heap_capacity(),
         }
     }
 
@@ -156,23 +179,43 @@ impl CompressedBitmap {
                 width: *width,
                 height: *height,
             },
-            CompressedBitmap::Lossless(define_bits_lossless) => BitmapSize {
-                width: define_bits_lossless.width.into(),
-                height: define_bits_lossless.height.into(),
+            Self::Lossless { width, height, .. } => BitmapSize {
+                width: (*width).into(),
+                height: (*height).into(),
             },
         }
     }
-    pub(crate) fn encoded(&self) -> ruffle_render::bitmap::EncodedBitmap<'_> {
+
+    // The decoder borrows the tag only for this call. Its compressed bytes can
+    // therefore live in either a heap allocation or a read-only mmap.
+    pub(crate) fn with_encoded<R>(
+        &self,
+        f: impl FnOnce(ruffle_render::bitmap::EncodedBitmap<'_>) -> R,
+    ) -> R {
         use ruffle_render::bitmap::EncodedBitmap;
         match self {
-            Self::Jpeg { data, alpha, .. } => EncodedBitmap::Jpeg {
+            Self::Jpeg { data, alpha, .. } => f(EncodedBitmap::Jpeg {
                 data,
                 alpha: alpha.as_deref(),
-            },
-            Self::Lossless(tag) => EncodedBitmap::Lossless(tag),
+            }),
+            Self::Lossless {
+                version,
+                id,
+                format,
+                width,
+                height,
+                data,
+            } => f(EncodedBitmap::Lossless(&DefineBitsLossless {
+                version: *version,
+                id: *id,
+                format: *format,
+                width: *width,
+                height: *height,
+                data: std::borrow::Cow::Borrowed(data),
+            })),
         }
     }
     pub fn decode(&self) -> Result<RenderBitmap<'static>, RenderError> {
-        self.encoded().decode()
+        self.with_encoded(|source| source.decode())
     }
 }

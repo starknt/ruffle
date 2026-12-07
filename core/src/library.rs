@@ -237,7 +237,7 @@ impl<'gc> MovieLibrary<'gc> {
                 let avm2_class = bitmap.avm2_class();
                 let instance = match bitmap.compressed() {
                     // Both lossless tags decode to RGBA at their declared dimensions.
-                    CompressedBitmap::Lossless(_) if self.shared_bitmap_placements => {
+                    CompressedBitmap::Lossless { .. } if self.shared_bitmap_placements => {
                         let data = BitmapData::from_symbol(mc, bitmap.symbol_image());
                         Bitmap::new_with_bitmap_data(mc, id, data, true, self.swf)
                     }

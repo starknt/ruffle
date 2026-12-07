@@ -444,6 +444,7 @@ pub struct Player {
     external_gc: ExternalGcPacing,
     full_gc_requested: bool,
     pressure_gc_pending: bool,
+    unload_gc: Option<u64>,
     pressure_collection: Option<ruffle_memory::PressureCollection>,
     tick_deadline: Option<Instant>,
     frame_budget: Option<FrameBudget>,
@@ -851,6 +852,7 @@ impl Player {
                         }))
             })
             && (self.pressure_gc_pending
+                || self.unload_gc.is_some()
                 || self.gc_arena.borrow().metrics().allocation_debt() > GC_BACKLOG_UNITS)
         {
             self.collect_garbage();
@@ -1455,6 +1457,53 @@ impl Player {
 
     pub fn memory_scope(&self) -> &ruffle_memory::MemoryScope {
         self.gc_memory.scope()
+    }
+
+    /// Cumulative uncompressed sizes for detached AVM2 loader contents.
+    /// An activity counter, not an estimate of currently live memory.
+    pub fn unloaded_movie_bytes(&self) -> u64 {
+        self.gc_arena
+            .borrow()
+            .mutate(|_, root| root.data.borrow().load_manager.unloaded_movie_bytes)
+    }
+
+    /// A collection already in progress can have marked objects before unload.
+    /// Natural GC during the grace period counts toward this checkpoint.
+    pub fn unload_gc_target(&self) -> u64 {
+        let arena = self.gc_arena.borrow();
+        let active = arena.collection_phase() != gc_arena::arena::CollectionPhase::Sleeping;
+        arena
+            .metrics()
+            .last_completed_cycle()
+            .number
+            .saturating_add(1 + u64::from(active))
+    }
+
+    pub fn unload_gc_complete(&self, target: u64) -> bool {
+        self.gc_arena
+            .borrow()
+            .metrics()
+            .last_completed_cycle()
+            .number
+            >= target
+    }
+
+    pub fn request_unload_gc(&mut self, target: u64) {
+        if !self.unload_gc_complete(target) {
+            self.unload_gc = Some(
+                target
+                    .min(self.unload_gc_target())
+                    .max(self.unload_gc.unwrap_or(0)),
+            );
+        }
+    }
+
+    pub fn snapshot_cache_state(&self) -> (usize, u64, usize) {
+        self.snapshots.trim_state()
+    }
+
+    pub fn trim_snapshot_record(&mut self, through: u64) -> usize {
+        self.snapshots.trim_one(through)
     }
 
     pub fn memory_snapshot(&self) -> ruffle_memory::MemorySnapshot {
@@ -3282,6 +3331,12 @@ impl Player {
             .map(|client| client.span(tracy_client::span_location!("Aola GC collect_debt"), 0));
         let mut arena = self.gc_arena.borrow_mut();
         let previous_cycle = arena.metrics().last_completed_cycle().number;
+        if self
+            .unload_gc
+            .is_some_and(|target| previous_cycle >= target)
+        {
+            self.unload_gc = None;
+        }
         let watch_clocks = !self.host_playback.wall_classes.is_empty();
         let was_sweeping = watch_clocks && arena.collection_phase() == CollectionPhase::Sweeping;
         let before = ruffle_render::profile::enabled().then(|| {
@@ -3313,7 +3368,7 @@ impl Player {
             self.external_gc
                 .schedule(arena.metrics(), external, pressure.level);
             let debt = arena.metrics().allocation_debt();
-            if debt > 0.0 || self.pressure_gc_pending {
+            if debt > 0.0 || self.pressure_gc_pending || self.unload_gc.is_some() {
                 // Natural debt discounts work already done. During marking it
                 // can approach the live object count without ever exceeding it.
                 use ruffle_memory::PressureLevel;
@@ -3346,6 +3401,10 @@ impl Player {
                         } else {
                             self.pressure_collection = Some(request);
                         }
+                    } else if self.unload_gc.is_some() {
+                        // Honor the existing work grant even when natural debt
+                        // has reached zero. Never block to finish a cycle here.
+                        arena.finish_cycle_until(expired);
                     } else {
                         arena.collect_debt_until(expired);
                     }
@@ -3390,7 +3449,11 @@ impl Player {
                 }
             }
         }
-        let completed = arena.metrics().last_completed_cycle().number != previous_cycle;
+        let cycle = arena.metrics().last_completed_cycle().number;
+        if self.unload_gc.is_some_and(|target| cycle >= target) {
+            self.unload_gc = None;
+        }
+        let completed = cycle != previous_cycle;
         // White weak references stop upgrading as soon as sweeping starts.
         // An explicit collection may start and finish the sweep in this call.
         let refresh_clocks = watch_clocks
@@ -4071,6 +4134,7 @@ impl PlayerBuilder {
                 external_gc: ExternalGcPacing::default(),
                 full_gc_requested: false,
                 pressure_gc_pending: false,
+                unload_gc: None,
                 pressure_collection: None,
                 tick_deadline: None,
                 frame_budget: None,
@@ -4729,6 +4793,53 @@ mod tests {
         player.mutate_with_update_context(|c| {
             assert!(c.dynamic_root.fetch(&weak).upgrade(c.gc()).is_none());
         });
+    }
+
+    #[test]
+    fn unload_finishes_a_fresh_cycle_without_debt_or_a_blocking_checkpoint() {
+        use gc_arena::{Gc, GcWeak};
+        let session = PlayerBuilder::new().build();
+        let mut player = session.lock().unwrap();
+        player.gc_arena.borrow_mut().finish_cycle();
+        let (strong, weak) = player.mutate_with_update_context(|c| {
+            let gc = c.gc();
+            let value = Gc::new(gc, 42_u32);
+            (
+                c.dynamic_root.stash::<Rootable![u32]>(gc, value),
+                c.dynamic_root
+                    .stash::<Rootable![GcWeak<'_, u32>]>(gc, Gc::new(gc, Gc::downgrade(value))),
+            )
+        });
+        assert!(player.gc_arena.borrow_mut().finish_marking().is_some());
+        drop(strong);
+        let period = Duration::from_millis(16);
+        let mut scheduler = ruffle_scheduler::FrameScheduler::new(period);
+        let start = Instant::now();
+        let expired = scheduler.begin_wake(start - 2 * period);
+        let target = player.unload_gc_target();
+        player.request_unload_gc(target);
+        player.set_frame_budget(expired.clone());
+        player.collect_garbage();
+        assert_eq!(expired.usage(Work::Gc).units, 0);
+        assert!(!player.unload_gc_complete(target));
+        for i in 1..=2000 {
+            player.set_frame_budget(scheduler.begin_wake(start + i * period));
+            {
+                let arena = player.gc_arena.borrow();
+                let metrics = arena.metrics();
+                metrics.adjust_debt(-metrics.allocation_debt());
+            }
+            player.collect_garbage();
+            if player.unload_gc_complete(target) {
+                break;
+            }
+        }
+        assert!(player.unload_gc_complete(target));
+        player.mutate_with_update_context(|c| {
+            assert!(c.dynamic_root.fetch(&weak).upgrade(c.gc()).is_none());
+        });
+        player.request_unload_gc(target);
+        assert!(player.unload_gc.is_none());
     }
 
     #[test]

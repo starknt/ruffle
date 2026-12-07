@@ -18,6 +18,7 @@ fn measured_vulkan_adapters_select_the_verified_defaults_without_overrides() {
         "RUFFLE_BITMAP_GRID",
         "RUFFLE_BITMAP_RESIDENCY",
         "RUFFLE_FILTER_CACHE_TRANSFER",
+        "RUFFLE_PARALLEL_STAGE_ENCODING",
     ] {
         assert!(
             std::env::var_os(variable).is_none(),
@@ -26,6 +27,7 @@ fn measured_vulkan_adapters_select_the_verified_defaults_without_overrides() {
     }
     let standalone = gpu();
     assert!(!standalone.bitmap_grid_enabled());
+    assert!(!standalone.parallel_stage_encoding);
     assert_eq!(standalone.filter_cache_writeback_name(), "draw");
     assert_eq!(standalone.bitmap_residency_name(), "lru");
     let info = standalone.adapter.get_info();
@@ -44,6 +46,7 @@ fn measured_vulkan_adapters_select_the_verified_defaults_without_overrides() {
         standalone.device.clone(),
     )
     .unwrap();
+    assert_eq!(descriptors.parallel_stage_encoding, info.vendor == 0x10de);
     assert!(
         descriptors.bitmap_grid_enabled,
         "verified grid default is disabled"
@@ -3692,6 +3695,164 @@ fn render_filter_chain_with_stage(
         results.push((image, work));
     }
     results
+}
+
+#[test]
+#[ignore = "requires a Vulkan adapter"]
+fn cold_filtered_cache_burst_matches_serial_stage_pixels() {
+    check_cache_burst(false);
+}
+
+#[test]
+#[ignore = "requires a Vulkan adapter"]
+fn large_offscreen_cache_burst_matches_serial_stage_pixels() {
+    check_cache_burst(true);
+}
+
+fn check_cache_burst(offscreen: bool) {
+    use ruffle_render::{
+        backend::BitmapCacheEntry,
+        bitmap::{Bitmap, BitmapFormat, PixelRegion, PixelSnapping},
+        filters::Filter,
+        transform::Transform,
+    };
+    let render = |parallel, measure_gpu, readback: bool| {
+        let mut descriptors = gpu();
+        let config = Arc::get_mut(&mut descriptors).unwrap();
+        config.parallel_stage_encoding = parallel;
+        config.filter_cache_writeback = crate::descriptors::FilterCacheWriteback::Transfer;
+        let target = TextureTarget::new(&descriptors.device, (192, 128)).unwrap();
+        let timing = cfg!(feature = "profile-with-tracy")
+            || (measure_gpu && descriptors.capabilities.encoder_timestamps);
+        let mut renderer =
+            WgpuRenderBackend::with_options(descriptors, target, measure_gpu).unwrap();
+        renderer.set_quality(StageQuality::High).unwrap();
+        let mut stage = CommandList::new();
+        let mut entries = Vec::new();
+        for i in 0..96 {
+            let size = 16.try_into().unwrap();
+            let handle = renderer.create_bitmap_cache(size, size).unwrap();
+            let mut content = CommandList::new();
+            let color = Color {
+                r: 255,
+                g: (i * 2) as u8,
+                b: (255 - i) as u8,
+                a: 192,
+            };
+            rect(&mut content, 4.25, 3.75, 7.0, 8.0, color);
+            entries.push(BitmapCacheEntry {
+                handle: handle.clone(),
+                commands: content,
+                clear: Color::TRANSPARENT,
+                filters: vec![Filter::BlurFilter(swf::BlurFilter {
+                    blur_x: swf::Fixed16::from_f32(3.0),
+                    blur_y: swf::Fixed16::from_f32(3.0),
+                    flags: swf::BlurFilterFlags::from_passes(3),
+                })],
+            });
+            stage.render_bitmap(
+                handle,
+                Transform {
+                    matrix: Matrix::translate(
+                        Twips::from_pixels_i32(i % 12 * 16),
+                        Twips::from_pixels_i32(i / 12 * 16),
+                    ),
+                    ..Default::default()
+                },
+                true,
+                PixelSnapping::Always,
+                PixelRegion::for_whole_size(16, 16),
+            );
+        }
+        if offscreen {
+            // BitmapData.draw precedes the next packet. First establish the
+            // realtime route without warming any of the cache entries.
+            assert!(renderer.prepare_frame().unwrap());
+            let first = renderer
+                .try_capture_stage_packet(Color::BLACK, CommandList::new(), Vec::new())
+                .unwrap()
+                .unwrap();
+            let (work, _frame) = renderer.encode_stage_packet(first).unwrap();
+            renderer
+                .confirm_stage_submission(work.submit().unwrap())
+                .unwrap();
+            let output = readback.then(|| {
+                renderer
+                    .register_bitmap(Bitmap::new(
+                        192,
+                        128,
+                        BitmapFormat::Rgba,
+                        vec![0; 192 * 128 * 4],
+                    ))
+                    .unwrap()
+            });
+            renderer
+                .render_offscreen_caches(std::mem::take(&mut entries), StageQuality::High)
+                .unwrap()
+                .unwrap();
+            if let Some(output) = output {
+                // A synchronous BitmapData read has to see both halves even
+                // when the next stage packet has not been captured yet.
+                let sync = renderer
+                    .render_offscreen(
+                        output,
+                        stage,
+                        StageQuality::High,
+                        PixelRegion::for_whole_size(192, 128),
+                    )
+                    .unwrap()
+                    .unwrap();
+                let mut data = Vec::new();
+                renderer
+                    .resolve_sync_handle(
+                        sync,
+                        Box::new(|bytes, stride| {
+                            for y in 0..128 {
+                                data.extend_from_slice(&bytes[y * stride as usize..][..192 * 4]);
+                            }
+                        }),
+                    )
+                    .unwrap();
+                assert_eq!(data.len(), 192 * 128 * 4);
+                assert!(data.iter().any(|&v| v != 0));
+                return data;
+            }
+        }
+        assert!(renderer.prepare_frame().unwrap());
+        let packet = renderer
+            .try_capture_stage_packet(Color::BLACK, stage, entries)
+            .unwrap()
+            .unwrap();
+        let (mut work, _frame) = renderer.encode_stage_packet(packet).unwrap();
+        renderer.target().encode_readback(work.encoder());
+        // The VM has already handed off the complete prefix by the time
+        // the stage is sealed. A query range stays on its original encoder.
+        let deferred = work.encoder().pending_render_passes();
+        if !offscreen {
+            if parallel && !timing {
+                assert!(deferred >= 192, "only {deferred} passes left for the stage");
+            }
+            assert_eq!(
+                deferred < 512,
+                parallel && !timing,
+                "{deferred} pending passes"
+            );
+        }
+        assert_eq!(work.encoder().will_split_stage(), parallel && !timing);
+        let index = std::thread::spawn(move || work.submit().unwrap())
+            .join()
+            .unwrap();
+        renderer.confirm_stage_submission(index).unwrap();
+        let image = renderer.capture_frame().unwrap().unwrap();
+        assert_ne!(image.get_pixel(8, 8), image.get_pixel(184, 120));
+        image.into_raw()
+    };
+    let serial = render(false, false, false);
+    assert_eq!(serial, render(true, false, false));
+    assert_eq!(serial, render(true, true, false));
+    if offscreen {
+        assert_eq!(render(false, false, true), render(true, false, true));
+    }
 }
 
 #[test]
@@ -7639,4 +7800,41 @@ fn flat_resident_draws_use_current_transforms_without_recapturing_each_leaf() {
     let image = renderer.capture_frame().unwrap().unwrap();
     assert_eq!(image.get_pixel(2, 2).0, [255, 255, 255, 255]);
     assert_eq!(image.get_pixel(10, 2).0, [255, 0, 0, 255]);
+}
+
+#[test]
+#[ignore = "requires Vulkan with 4x MSAA"]
+fn common_pipeline_preparation_reuses_the_draw_caches_without_submitting() {
+    let d = gpu();
+    let submitted = d.runtime.stats().submitted;
+    let before = d.device.pipeline_compile_stats().0;
+    assert!(Descriptors::prepare_common_pipelines(&Arc::downgrade(&d), 4, || true).is_ok());
+    let prepared = d.device.pipeline_compile_stats().0;
+    assert!(prepared > before);
+    Descriptors::prepare_common_pipelines(&Arc::downgrade(&d), 4, || true).unwrap();
+    d.pipelines(4, wgpu::TextureFormat::Rgba8Unorm)
+        .unwrap()
+        .bitmap[crate::blend::TrivialBlend::Normal]
+        .stencilless_pipeline()
+        .unwrap();
+    assert_eq!(d.device.pipeline_compile_stats().0, prepared);
+    assert_eq!(d.runtime.stats().submitted, submitted);
+    assert_eq!(d.runtime.stats().creation_retries, 0);
+    let fresh = gpu();
+    let cold = fresh.device.pipeline_compile_stats().0;
+    Descriptors::prepare_common_pipelines(&Arc::downgrade(&fresh), 4, || false).unwrap();
+    assert_eq!(fresh.device.pipeline_compile_stats().0, cold);
+    let weak = Arc::downgrade(&fresh);
+    let mut owner = Some(fresh);
+    let mut steps = 0;
+    Descriptors::prepare_common_pipelines(&weak, 4, || {
+        steps += 1;
+        if steps == 2 {
+            drop(owner.take());
+        }
+        true
+    })
+    .unwrap();
+    assert_eq!(steps, 2);
+    assert!(weak.upgrade().is_none());
 }

@@ -45,7 +45,7 @@ fn last_wrapper_removes_only_its_own_resource_index_entry() {
     assert!(!device.0.inner().index.lock().unwrap().contains_key(&key));
 }
 
-pub(super) fn device(limit: u64) -> Device {
+pub(crate) fn device(limit: u64) -> Device {
     device_with_staging_budget(limit, 64 * 1024 * 1024)
 }
 
@@ -1578,6 +1578,203 @@ fn changing_presentation_separates_normal_movie_manifests() {
 
 #[test]
 #[ignore = "requires a Vulkan adapter"]
+fn large_stage_keeps_cross_encoder_pixels_and_one_submission() {
+    check_split_stage(false);
+}
+
+#[test]
+#[ignore = "requires a Vulkan adapter"]
+fn early_stage_prefix_survives_upload_flush_and_cancels_on_failure() {
+    check_split_stage(true);
+}
+
+#[test]
+#[ignore = "requires a Vulkan adapter"]
+fn stage_tail_validation_precedes_joining_a_stopped_worker() {
+    let device = device(4096);
+    let buffer = device
+        .create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: 4,
+            usage: wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        })
+        .unwrap();
+    let mut encoder = device.create_command_encoder(&Default::default()).unwrap();
+    let written = encoder.pending_bitmap_write();
+    let before = device.runtime().stats().submitted;
+    // Both halves fail. A premature join reports the worker failure and
+    // never reaches the native validation of the out-of-bounds clear.
+    encoder.raw.prefix = Some(deferred::Pending::disconnected());
+    encoder.clear_buffer(&buffer, 0, Some(8));
+    let Err(failure) = encoder.finish() else {
+        panic!("a failed stage must not produce a command buffer");
+    };
+    assert_eq!(failure.kind(), RenderFailureKind::Validation);
+    assert!(!written.load(Ordering::Acquire));
+    assert_eq!(device.runtime().stats().submitted, before);
+}
+
+fn check_split_stage(early: bool) {
+    let device = device(2 * 1024 * 1024);
+    let texture = device
+        .create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        })
+        .unwrap();
+    let view = texture.create_view(&Default::default()).unwrap();
+    let saved = device
+        .create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: 8,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        })
+        .unwrap();
+    let mut encoder = device.create_command_encoder(&Default::default()).unwrap();
+    encoder.defer_passes();
+    let submitted = encoder.pending_bitmap_write();
+    let clear = |encoder: &mut CommandEncoder, color| {
+        drop(encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &view,
+                resolve_target: None,
+                depth_slice: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(color),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            ..Default::default()
+        }));
+    };
+    let capture = |encoder: &mut CommandEncoder, offset| {
+        encoder.copy_texture_to_buffer(
+            texture.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &saved,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset,
+                    ..Default::default()
+                },
+            },
+            texture.size(),
+        );
+    };
+    encoder.stage_cache_boundary(1, 2).unwrap();
+    assert!(!encoder.raw.has_boundary());
+    encoder.push_debug_group("one cache");
+    for _ in 0..384 {
+        clear(&mut encoder, wgpu::Color::RED);
+    }
+    encoder.stage_cache_boundary(1, 2).unwrap();
+    encoder.pop_debug_group();
+    assert!(!encoder.raw.has_boundary());
+    encoder.stage_cache_boundary(1, 2).unwrap();
+    assert!(encoder.raw.has_boundary());
+    assert!(!encoder.raw.can_split());
+    assert!(device.0.inner().stage_encoder.get().is_none());
+    if early {
+        for _ in 0..192 {
+            clear(&mut encoder, wgpu::Color::RED);
+        }
+        encoder.stage_cache_boundary(1, 2).unwrap();
+        assert!(encoder.raw.prefix.is_some());
+        assert_eq!(encoder.pending_render_passes(), 0);
+    }
+    // The suffix must observe the last attachment from the first buffer
+    // before overwriting it. No extra queue turn may become visible.
+    capture(&mut encoder, 0);
+    for _ in 0..384 {
+        clear(&mut encoder, wgpu::Color::GREEN);
+    }
+    capture(&mut encoder, 4);
+    assert!(encoder.will_split_stage());
+    let (tx, rx) = crossbeam_channel::bounded(1);
+    encoder.map_read_on_submit(&saved, 8, move |r| {
+        let _ = tx.send(r);
+    });
+    // Upload pressure and explicit readbacks use finish() before dispatch.
+    let commands = if early {
+        encoder.finish().unwrap()
+    } else {
+        encoder.finish_stage().unwrap()
+    };
+    assert!(commands.trailing.is_some());
+    assert!(!submitted.load(Ordering::Acquire));
+    let before = device.runtime().stats().submitted;
+    device.queue().submit([commands]).unwrap();
+    assert_eq!(device.runtime().stats().submitted, before + 1);
+    assert!(submitted.load(Ordering::Acquire));
+    device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    rx.recv().unwrap().unwrap();
+    assert_eq!(
+        &*saved.get_mapped_range(..).unwrap(),
+        &[255, 0, 0, 255, 0, 255, 0, 255]
+    );
+    saved.unmap();
+
+    // Fail inside the early prefix or the late continuation. Neither error
+    // may publish a pending bitmap or consume the next queue turn.
+    let mut invalid = device.create_command_encoder(&Default::default()).unwrap();
+    invalid.defer_passes();
+    let written = invalid.pending_bitmap_write();
+    for _ in 0..384 {
+        clear(&mut invalid, wgpu::Color::RED);
+    }
+    invalid.stage_cache_boundary(1, 2).unwrap();
+    for _ in 0..384 {
+        clear(&mut invalid, wgpu::Color::GREEN);
+    }
+    capture(&mut invalid, saved.size());
+    if early {
+        invalid.stage_cache_boundary(1, 2).unwrap();
+        assert!(invalid.raw.prefix.is_some());
+    }
+    assert!(invalid.will_split_stage());
+    let stage = invalid.into_stage_work().unwrap();
+    let next = device.queue().reserve_submission().unwrap();
+    let before = device.runtime().stats().submitted;
+    assert_eq!(
+        stage.submit().unwrap_err().kind(),
+        RenderFailureKind::Validation
+    );
+    assert_eq!(device.runtime().stats().submitted, before);
+    assert!(!written.load(Ordering::Acquire));
+    next.submit([]).unwrap();
+
+    if early {
+        let mut cancelled = device.create_command_encoder(&Default::default()).unwrap();
+        cancelled.defer_passes();
+        let written = cancelled.pending_bitmap_write();
+        for _ in 0..2 {
+            for _ in 0..384 {
+                clear(&mut cancelled, wgpu::Color::RED);
+            }
+            cancelled.stage_cache_boundary(1, 2).unwrap();
+        }
+        assert!(cancelled.raw.prefix.is_some());
+        let before = device.runtime().stats().submitted;
+        drop(cancelled.into_stage_work().unwrap());
+        assert_eq!(device.runtime().stats().submitted, before);
+        assert!(!written.load(Ordering::Acquire));
+        device.queue().submit([]).unwrap();
+    }
+}
+
+#[test]
+#[ignore = "requires a Vulkan adapter"]
 fn queued_stage_copy_precedes_a_later_upload_after_a_successor_is_cancelled() {
     let device = device(2 * 1024 * 1024);
     let queue = device.queue();
@@ -1681,4 +1878,51 @@ fn compulsory_allocation_reclaims_a_cold_shape_in_the_same_frame() {
     let replacement = buffer(32 * 1024).unwrap();
     assert!(cached.get().is_none());
     assert_eq!(replacement.size(), 32 * 1024);
+}
+
+#[test]
+#[ignore = "requires a Vulkan adapter and RUFFLE_PIPELINE_HISTORY=record"]
+fn managed_movie_rotation_keeps_sqlite_off_the_foreground_thread() {
+    use ruffle_memory::private_cache::DiskBudget;
+    #[derive(Debug)]
+    struct Recorder(std::sync::mpsc::Sender<std::thread::ThreadId>);
+    impl DiskBudget for Recorder {
+        fn hit(&self, _: &std::path::Path) {}
+        fn publish(
+            &self,
+            path: &std::path::Path,
+            _: u64,
+            write: &mut dyn FnMut() -> std::io::Result<()>,
+        ) -> std::io::Result<()> {
+            if path.extension().is_some_and(|e| e == "recipes") {
+                self.0.send(std::thread::current().id()).unwrap();
+            }
+            write()
+        }
+    }
+    let dir = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
+    let d = device(8 << 20);
+    let (tx, rx) = std::sync::mpsc::channel();
+    // SAFETY: only this test has access to this dedicated private directory.
+    unsafe {
+        d.enable_managed_cache(
+            &dir.path().join("cache"),
+            "test",
+            Some(Arc::new(Recorder(tx))),
+        );
+    }
+    let h = d.history().unwrap();
+    h.begin(&d, 1, b"movie", "header", "High");
+    let obs = d
+        .ready_pipeline_history(Family::Compositor, || signature(format_args!("test")))
+        .unwrap();
+    let mut uses = PipelineUses::default();
+    d.record_external_pipeline_use(&mut uses, Some(&obs), None);
+    uses.submitted(&d);
+    d.pipeline_history_presentation(|| "FSR".into());
+    assert_ne!(
+        rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap(),
+        std::thread::current().id()
+    );
+    d.flush_pipeline_cache();
 }

@@ -322,6 +322,7 @@ impl<T: Hash> Hash for Resource<T> {
 }
 
 struct DeviceInner {
+    stage_encoder: OnceLock<Option<deferred::Worker>>,
     paced_owners: std::sync::atomic::AtomicUsize,
     reclaim_requested: AtomicBool,
     decoded: OnceLock<Option<crate::pipeline_cache::decoded::Store>>,
@@ -416,6 +417,7 @@ impl Device {
     pub fn new(raw: wgpu::Device, queue: wgpu::Queue, runtime: GpuRuntime) -> Self {
         Self(
             Arc::new(DeviceInner {
+                stage_encoder: OnceLock::new(),
                 paced_owners: Default::default(),
                 reclaim_requested: Default::default(),
                 diagnostics: diagnostics::Diagnostics::new(&raw),
@@ -484,24 +486,38 @@ impl Device {
     /// caller must control its ancestry, permissions and contents across runs.
     /// Its parent directory must already exist.
     pub unsafe fn enable_pipeline_cache(&self, dir: &Path, host_abi: &str) -> PipelineCacheStatus {
-        self.0
-            .inner()
-            .meshes
-            .get_or_init(|| crate::pipeline_cache::mesh::MeshCache::from_env(dir).map(Arc::new));
+        // SAFETY: inherited from enable_pipeline_cache.
+        unsafe { self.enable_managed_cache(dir, host_abi, None) }
+    }
+
+    /// Share file admission with the native host without exposing device state.
+    ///
+    /// # Safety
+    /// The same installation-private directory requirements as enable_pipeline_cache
+    /// apply. The budget controller must not replace or modify driver snapshots.
+    pub unsafe fn enable_managed_cache(
+        &self,
+        dir: &Path,
+        host_abi: &str,
+        budget: Option<ruffle_memory::private_cache::SharedBudget>,
+    ) -> PipelineCacheStatus {
+        self.0.inner().meshes.get_or_init(|| {
+            crate::pipeline_cache::mesh::MeshCache::from_env(dir, budget.clone()).map(Arc::new)
+        });
         self.0
             .inner()
             .decoded
-            .get_or_init(|| crate::pipeline_cache::decoded::Store::from_env(dir));
+            .get_or_init(|| crate::pipeline_cache::decoded::Store::from_env(dir, budget.clone()));
         self.0
             .inner()
             .history
-            .get_or_init(|| history::History::open(self, dir, host_abi));
+            .get_or_init(|| history::History::open(self, dir, host_abi, budget.clone()));
         self.0
             .inner()
             .pipeline_cache
             .get_or_init(|| {
                 // SAFETY: the caller guarantees the cache directory's provenance.
-                unsafe { PipelineCacheState::open(self.raw(), dir, host_abi) }
+                unsafe { PipelineCacheState::open(self.raw(), dir, host_abi, budget) }
             })
             .status()
     }
@@ -617,6 +633,19 @@ impl Device {
             h.save();
         }
     }
+    pub(crate) fn speculative_pipeline(
+        &self,
+        build: impl FnOnce() -> Result<(), RenderFailure>,
+    ) -> Result<(), RenderFailure> {
+        if !self.speculation_fits() {
+            return Err(RenderFailure::new(
+                RenderFailureKind::BudgetExceeded,
+                "preparation skipped under pressure",
+            ));
+        }
+        history::run_speculative(build)
+    }
+
     fn speculation_fits(&self) -> bool {
         self.runtime().check_health().is_ok()
             && self.runtime().pressure() < ruffle_memory::PressureLevel::Moderate
@@ -715,7 +744,7 @@ impl Device {
 
     pub fn flush_pipeline_cache(&self) -> bool {
         if let Some(h) = self.history() {
-            h.save();
+            h.flush();
         }
         self.0
             .inner()
@@ -1647,11 +1676,65 @@ impl CommandEncoder {
         self.device.queue().submit([commands])?;
         Ok(())
     }
+    fn can_split_cache(&self) -> bool {
+        self.debug_groups.is_empty() && self.raw.prefix.is_none() && self.diagnostics.is_empty()
+    }
+
+    pub(crate) fn stage_cache_boundary(
+        &mut self,
+        index: usize,
+        count: usize,
+    ) -> Result<(), RenderFailure> {
+        if self.can_split_cache() {
+            self.raw.cache_boundary();
+            // In the last third, handing off everything recorded so far can
+            // starve the stage thread. Keep the earlier, balanced cut instead.
+            let substantial_tail = count - index > count / 3;
+            self.raw.start_prefix(&self.device, substantial_tail)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn offscreen_cache_boundary(&mut self) -> Result<(), RenderFailure> {
+        if self.can_split_cache() {
+            self.raw.start_offscreen(&self.device)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn will_split_stage(&self) -> bool {
+        self.raw.prefix.is_some() || (self.diagnostics.is_empty() && self.raw.can_split())
+    }
+
+    fn finish_stage(mut self) -> Result<CommandBuffer, RenderFailure> {
+        if self.diagnostics.is_empty() {
+            self.raw.start_prefix(&self.device, false)?;
+        }
+        self.finish()
+    }
+
     pub fn finish(mut self) -> Result<CommandBuffer, RenderFailure> {
-        self.raw.replay();
+        if self.raw.prefix.is_some() {
+            self.device.scoped(|_| {
+                self.raw.replay();
+                Ok(())
+            })?;
+        } else {
+            self.raw.replay();
+        }
         for pass in self.diagnostics.drain(..) {
             pass.finish(&self.device, &mut self.raw.immediate);
         }
+        // Native finish does most of the encoding on large filter bursts.
+        // Finish both halves in parallel, then join before moving any shared
+        // recording leases. On a tail error, Pending::drop still joins first.
+        self.device.runtime().check_health()?;
+        let raw = self.device.scoped(|_| Ok(self.raw.immediate.finish()))?;
+        let (raw, trailing) = match self.raw.prefix.take() {
+            Some(prefix) => (prefix.finish()?, Some(raw)),
+            None => (raw, None),
+        };
         let (uses, pending, pipeline_uses) = {
             let mut recording = self
                 .uses
@@ -1663,11 +1746,10 @@ impl CommandEncoder {
                 std::mem::take(&mut recording.pipeline_uses),
             )
         };
-        self.device.runtime().check_health()?;
-        let raw = self.device.scoped(|_| Ok(self.raw.immediate.finish()))?;
         // Recording::retain already closes this set transitively.
         Ok(CommandBuffer {
             raw,
+            trailing,
             uses: RecordedUses(uses),
             pipeline_uses,
             bitmap_writes: self.bitmap_writes,
@@ -1754,7 +1836,7 @@ impl StageWork {
         use ruffle_render::profile::{NativePhase, native_time};
         let commands = {
             let _timer = native_time(NativePhase::EncoderFinish);
-            self.encoder.finish()?
+            self.encoder.finish_stage()?
         };
         let _timer = native_time(NativePhase::QueueSubmit);
         self.turn.submit_until_closed([commands], closed)
@@ -1764,6 +1846,8 @@ impl StageWork {
 pub struct CommandBuffer {
     pipeline_uses: PipelineUses,
     raw: wgpu::CommandBuffer,
+    // Both parts share all leases and a single submission serial.
+    trailing: Option<wgpu::CommandBuffer>,
     bitmap_writes: Option<Arc<AtomicBool>>,
     uses: RecordedUses,
     pending: Vec<crate::gpu_runtime::UnsubmittedUse>,
@@ -2080,6 +2164,7 @@ impl Queue {
     ) -> Result<wgpu::SubmissionIndex, RenderFailure> {
         let commands = commands.into_iter().map(|raw| CommandBuffer {
             raw,
+            trailing: None,
             bitmap_writes: None,
             pipeline_uses: Default::default(),
             uses: RecordedUses::default(),
@@ -2140,6 +2225,7 @@ impl Queue {
                     bitmap_writes.extend(command.bitmap_writes);
                     pending.extend(command.pending);
                     raw.push(command.raw);
+                    raw.extend(command.trailing);
                     if uses.0.is_empty() {
                         uses = command.uses;
                     } else {
@@ -2206,7 +2292,7 @@ impl ComputePipeline {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 #[test]
 #[ignore = "requires a Vulkan adapter"]

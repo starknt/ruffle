@@ -423,7 +423,24 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
             .cloned();
         let profile_tile_targets =
             display.is_none() && self.filtered_tiles.is_some() && ruffle_render::profile::enabled();
-        for entry in cache_entries {
+        // Keep all timer queries with their resolve commands. A cache entry
+        // is a complete sequence of passes, including any nested debug groups.
+        let split = self.descriptors.parallel_stage_encoding
+            && !self.profiler.settings().enable_timer_queries;
+        let count = cache_entries.len();
+        // BitmapData.draw records live passes before the next stage packet.
+        // Only split large groups on an established packet route. The midpoint
+        // leaves a second group to record while the first encoder finishes.
+        let offscreen_midpoint =
+            (split && offscreen_quality.is_some() && self.packet_key.packet != 0 && count >= 64)
+                .then_some(count / 2);
+        for (index, entry) in cache_entries.into_iter().enumerate() {
+            let encoder = &mut self.active_frame.command_encoder.raw;
+            if split && offscreen_quality.is_none() {
+                encoder.stage_cache_boundary(index, count)?;
+            } else if offscreen_midpoint == Some(index) {
+                encoder.offscreen_cache_boundary()?;
+            }
             let prepared = crate::render_snapshot::PreparedSnapshot::capture(&entry.commands)?;
             // Only stage caches participate in redraw history and filtered tile reuse.
             let image =

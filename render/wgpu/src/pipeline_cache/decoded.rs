@@ -14,9 +14,18 @@ const BUDGET: u64 = if cfg!(target_os = "android") {
 
 pub(crate) struct Store(super::derived::Files);
 impl Store {
-    pub fn from_env(dir: &Path) -> Option<Self> {
-        super::derived::Files::open(dir, "decoded-v1", "RUFFLE_BITMAP_DECODE_CACHE", BUDGET)
-            .map(Self)
+    pub fn from_env(
+        dir: &Path,
+        host: Option<ruffle_memory::private_cache::SharedBudget>,
+    ) -> Option<Self> {
+        super::derived::Files::open(
+            dir,
+            "decoded-v1",
+            "RUFFLE_BITMAP_DECODE_CACHE",
+            BUDGET,
+            host,
+        )
+        .map(Self)
     }
     pub fn stats(&self) -> (u64, u64) {
         self.0.stats()
@@ -34,7 +43,7 @@ impl Store {
         }
         let file = entry(&self.0.dir, &source, size);
         if let Some(bitmap) = read(&file, size) {
-            self.0.note(true);
+            self.0.hit(&file);
             return Ok(bitmap);
         }
         self.0.note(false);

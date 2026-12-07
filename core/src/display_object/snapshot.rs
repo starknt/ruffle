@@ -266,6 +266,39 @@ impl Cache {
         self.sweep(new.saturating_mul(2).saturating_add(4))
     }
 
+    pub(crate) fn trim_state(&self) -> (usize, u64, usize) {
+        (self.records.len(), self.clock, self.used_bytes.get())
+    }
+
+    /// One registry record per unit. A frame or parent block may still own the
+    /// commands. Never invalidate a newer entry reusing the same display node.
+    pub(crate) fn trim_one(&mut self, through: u64) -> usize {
+        if self.records.is_empty() {
+            return 0;
+        }
+        self.next_record %= self.records.len();
+        let record = &self.records[self.next_record];
+        let before = self.used_bytes.get();
+        if record.commands.strong_count() == 1
+            && let Some(node) = record.node.upgrade()
+            && node.used.get() <= through
+            && let Ok(mut entry) = node.entry.try_borrow_mut()
+            && entry
+                .as_ref()
+                .is_some_and(|e| Rc::as_ptr(&e.commands) == record.commands.as_ptr())
+        {
+            entry.take();
+        }
+        if record.commands.strong_count() == 0 {
+            let dead = self.records.swap_remove(self.next_record);
+            self.bytes -= dead.bytes;
+            self.used_bytes.set(self.used_bytes.get() - dead.bytes);
+        } else {
+            self.next_record += 1;
+        }
+        before.saturating_sub(self.used_bytes.get())
+    }
+
     fn prune(&mut self) {
         self.next_record = 0;
         self.admissions = 0;
@@ -504,5 +537,28 @@ mod tests {
         drop(b);
         cache.prune();
         assert_eq!(cache.bytes, 0);
+    }
+    #[test]
+    fn manual_trim_preserves_recent_and_pinned_blocks() {
+        let mut cache = Cache::default();
+        let old = cache.new_node().unwrap();
+        let hot = cache.new_node().unwrap();
+        let block = entry();
+        let pinned = block.commands.clone();
+        assert!(cache.insert(&old, block));
+        assert!(cache.insert(&hot, entry()));
+        let (count, cutoff, _) = cache.trim_state();
+        cache.touch(&hot);
+        for _ in 0..count {
+            cache.trim_one(cutoff);
+        }
+        assert!(old.entry.borrow().is_some());
+        assert!(hot.entry.borrow().is_some());
+        drop(pinned);
+        for _ in 0..count {
+            cache.trim_one(cutoff);
+        }
+        assert!(old.entry.borrow().is_none());
+        assert!(hot.entry.borrow().is_some());
     }
 }

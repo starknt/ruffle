@@ -4,7 +4,7 @@ use swf::{CharacterId, TagCode};
 use thiserror::Error;
 
 pub use ruffle_common::tag_utils::{
-    MovieCache, SwfMovie, SwfMovieData, SwfMovieWeak, SwfSlice, SwfStream,
+    MovieCache, MovieCacheStats, SwfMovie, SwfMovieData, SwfMovieWeak, SwfSlice, SwfStream,
 };
 
 #[derive(Error, Debug)]

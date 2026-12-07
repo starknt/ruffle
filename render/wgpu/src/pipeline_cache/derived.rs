@@ -11,28 +11,44 @@ use std::{
 };
 pub(crate) struct Files {
     pub(super) dir: PathBuf,
+    host: Option<ruffle_memory::private_cache::SharedBudget>,
     writer: Option<mpsc::SyncSender<(CacheFile, Vec<u8>)>>,
     worker: Option<thread::JoinHandle<()>>,
     hits: AtomicU64,
     misses: AtomicU64,
 }
 impl Files {
-    pub fn open(dir: &Path, name: &str, switch: &str, budget: u64) -> Option<Self> {
+    pub fn open(
+        dir: &Path,
+        name: &str,
+        switch: &str,
+        budget: u64,
+        host: Option<ruffle_memory::private_cache::SharedBudget>,
+    ) -> Option<Self> {
         if std::env::var(switch).as_deref() != Ok("1") {
             return None;
         }
         let dir = private_dir(&private_dir(dir).ok()?.join(name)).ok()?;
         let (writer, receiver) = mpsc::sync_channel::<(CacheFile, Vec<u8>)>(1);
+        let manager = host.clone();
         let worker = thread::Builder::new()
             .name("ruffle-derived-save".into())
             .spawn(move || {
                 for (file, payload) in receiver {
-                    let _ = write(&file, &payload, budget);
+                    let _ = match &manager {
+                        Some(m) => {
+                            m.publish(&file.path, (payload.len() + HEADER_LEN) as u64, &mut || {
+                                file.store(&payload)
+                            })
+                        }
+                        None => write(&file, &payload, budget),
+                    };
                 }
             })
             .ok()?;
         Some(Self {
             dir,
+            host,
             writer: Some(writer),
             worker: Some(worker),
             hits: 0.into(),
@@ -50,6 +66,12 @@ impl Files {
         CacheFile {
             path: self.dir.join(format!("{identity:x}.{extension}")),
             identity,
+        }
+    }
+    pub(super) fn hit(&self, file: &CacheFile) {
+        self.note(true);
+        if let Some(host) = &self.host {
+            host.hit(&file.path);
         }
     }
     pub fn note(&self, hit: bool) {

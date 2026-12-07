@@ -1,10 +1,18 @@
 //! Stage passes carry native object handles and value arguments. The producer
 //! resolves VM bindings and leases. The consumer opens the actual wgpu passes,
-//! records draws and transfers in order, then finishes the same encoder.
+//! records draws and transfers in order, and submits the frame as one unit.
+use super::{Device, RenderFailure, RenderFailureKind};
+use crossbeam_channel::{Receiver, Sender, bounded};
 use std::{num::NonZeroU32, ops::Range};
 use wgpu::{Buffer, BufferSlice, Extent3d, QuerySet, TextureView};
 
 type Replay = Box<dyn FnOnce(&mut wgpu::CommandEncoder) + Send>;
+
+// Measured cold bursts can exceed 900 passes. Keep an ordinary stage on
+// one encoder and only start a helper if both pieces have substantial work.
+const MIN_PREFIX_PASSES: usize = 320;
+const MIN_TRAILING_PASSES: usize = 192;
+
 enum Command {
     Raster(Box<RasterBatch>),
     Compute(ComputeBatch),
@@ -14,16 +22,27 @@ enum Command {
 pub(super) struct NativeEncoder {
     pub(super) immediate: wgpu::CommandEncoder,
     commands: Option<Vec<Command>>,
+    raster_passes: usize,
+    boundary: Option<(usize, usize)>,
+    pub(super) prefix: Option<Pending>,
 }
 impl NativeEncoder {
     pub(super) fn new(immediate: wgpu::CommandEncoder) -> Self {
         Self {
             immediate,
             commands: None,
+            raster_passes: 0,
+            boundary: None,
+            prefix: None,
         }
     }
     pub(super) fn defer(&mut self) {
-        self.commands.get_or_insert_with(Vec::new);
+        if self.commands.is_none() {
+            // Live offscreen passes already reside in the native encoder.
+            // Only the deferred stream has an addressable command index.
+            self.raster_passes = 0;
+            self.commands = Some(Vec::new());
+        }
     }
     pub(super) fn deferred(&self) -> bool {
         self.commands.is_some()
@@ -41,19 +60,108 @@ impl NativeEncoder {
             let _span = ruffle_render::profile::native_time(
                 ruffle_render::profile::NativePhase::StagePassEncode,
             );
-            for cmd in commands {
-                match cmd {
-                    Command::Raster(batch) => batch.encode(&mut self.immediate),
-                    Command::Compute(batch) => batch.encode(&mut self.immediate),
-                    Command::Transfer(apply) => apply(&mut self.immediate),
-                }
-            }
+            Segment(commands).encode(&mut self.immediate);
         }
+    }
+    // Only cold cache bursts justify a second Vulkan command pool and thread.
+    // Count raster passes, not transfers: a single pass can have many uploads.
+    pub(super) fn cache_boundary(&mut self) {
+        if self.raster_passes >= MIN_PREFIX_PASSES
+            && self.boundary.is_none()
+            && let Some(commands) = &self.commands
+        {
+            self.boundary = Some((commands.len(), self.raster_passes));
+        }
+    }
+    #[cfg(test)]
+    pub(super) fn has_boundary(&self) -> bool {
+        self.boundary.is_some()
+    }
+    pub(super) fn can_split(&self) -> bool {
+        self.boundary
+            .is_some_and(|(_, passes)| self.raster_passes - passes >= MIN_TRAILING_PASSES)
+    }
+    // During capture the current boundary closes a complete cache. If the
+    // final picture itself crossed the threshold, use the saved boundary
+    // instead. Never move a live pass or an open debug group to the helper.
+    pub(super) fn start_prefix(
+        &mut self,
+        device: &Device,
+        at_boundary: bool,
+    ) -> Result<(), RenderFailure> {
+        if self.prefix.is_some() || !self.can_split() {
+            return Ok(());
+        }
+        let cut = if at_boundary { None } else { self.boundary };
+        self.dispatch(device, cut)
+    }
+
+    pub(super) fn start_offscreen(&mut self, device: &Device) -> Result<(), RenderFailure> {
+        // Live commands are already encoded. Only their native finish moves
+        // to the helper. Small or mostly cached batches stay on the caller.
+        if self.deferred() || self.raster_passes < 160 {
+            return Ok(());
+        }
+        self.dispatch(device, None)
+    }
+
+    fn dispatch(
+        &mut self,
+        device: &Device,
+        cut: Option<(usize, usize)>,
+    ) -> Result<(), RenderFailure> {
+        debug_assert!(self.prefix.is_none());
+        let inner = device.0.inner();
+        if inner.diagnostics.is_some() {
+            return Ok(());
+        }
+        let Some(worker) = inner.stage_encoder.get_or_init(Worker::start) else {
+            return Ok(());
+        };
+        let next = device.scoped(|raw| {
+            Ok(raw.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("Stage cache continuation"),
+            }))
+        })?;
+        let segment = if let Some(commands) = &mut self.commands {
+            let tail = if let Some((at, _)) = cut {
+                commands.split_off(at)
+            } else {
+                // Bound the reservation even for transfer-heavy streams.
+                Vec::with_capacity(commands.len().min(1024))
+            };
+            Segment(std::mem::replace(commands, tail))
+        } else {
+            Segment(Vec::new())
+        };
+        let (tx, rx) = bounded(1);
+        let job = Job {
+            device: device.clone(),
+            encoder: std::mem::replace(&mut self.immediate, next),
+            segment,
+            reply: tx,
+        };
+        if let Err(error) = worker.0.try_send(job) {
+            // Another stage owns the worker, or it has stopped. Keep the
+            // complete original stream, including any immediate operations.
+            let mut job = error.into_inner();
+            self.immediate = job.encoder;
+            if let Some(commands) = &mut self.commands {
+                job.segment.0.append(commands);
+                *commands = job.segment.0;
+            }
+        } else {
+            self.raster_passes = cut.map_or(0, |(_, passes)| self.raster_passes - passes);
+            self.prefix = Some(Pending(Some(rx)));
+        }
+        self.boundary = None;
+        Ok(())
     }
     pub(super) fn begin_render_pass(
         &mut self,
         desc: &wgpu::RenderPassDescriptor<'_>,
     ) -> Raster<'_> {
+        self.raster_passes += 1;
         let Some(list) = &mut self.commands else {
             return Raster::Live(self.immediate.begin_render_pass(desc));
         };
@@ -85,6 +193,81 @@ impl NativeEncoder {
             unreachable!()
         };
         Compute::Deferred(&mut batch.dispatch)
+    }
+}
+
+struct Segment(Vec<Command>);
+
+impl Segment {
+    fn encode(self, encoder: &mut wgpu::CommandEncoder) {
+        for cmd in self.0 {
+            match cmd {
+                Command::Raster(batch) => batch.encode(encoder),
+                Command::Compute(batch) => batch.encode(encoder),
+                Command::Transfer(apply) => apply(encoder),
+            }
+        }
+    }
+}
+
+type Encoded = Result<wgpu::CommandBuffer, RenderFailure>;
+struct Job {
+    device: Device,
+    encoder: wgpu::CommandEncoder,
+    segment: Segment,
+    reply: Sender<Encoded>,
+}
+
+// The idle thread only owns the receiver. Dropping the last device closes
+// its sender, so a worker can never keep an otherwise idle device alive.
+pub(super) struct Worker(Sender<Job>);
+
+impl Worker {
+    fn start() -> Option<Self> {
+        let (tx, rx) = bounded::<Job>(1);
+        std::thread::Builder::new()
+            .name("ruffle-encode".into())
+            .spawn(move || {
+                while let Ok(mut job) = rx.recv() {
+                    let result = job.device.scoped(|_| {
+                        job.segment.encode(&mut job.encoder);
+                        Ok(job.encoder.finish())
+                    });
+                    let _ = job.reply.send(result);
+                }
+            })
+            .ok()?;
+        Some(Self(tx))
+    }
+}
+
+pub(super) struct Pending(Option<Receiver<Encoded>>);
+
+impl Pending {
+    #[cfg(test)]
+    pub(super) fn disconnected() -> Self {
+        let (_, rx) = bounded(1);
+        Self(Some(rx))
+    }
+
+    pub(super) fn finish(mut self) -> Encoded {
+        self.0
+            .take()
+            .expect("single stage prefix")
+            .recv()
+            .map_err(|_| {
+                RenderFailure::new(RenderFailureKind::Internal, "stage encoding worker stopped")
+            })?
+    }
+}
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        // Cancelled encoders must retain their recording leases until the
+        // worker has stopped using the corresponding native handles.
+        if let Some(rx) = self.0.take() {
+            let _ = rx.recv();
+        }
     }
 }
 

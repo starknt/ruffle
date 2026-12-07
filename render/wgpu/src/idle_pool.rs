@@ -257,6 +257,20 @@ impl crate::resource_scheduler::Reclaim for Mutex<State> {
             .first_key_value()
             .map(|(id, _)| *id)
     }
+    fn try_trim(&self, before: u64) -> u64 {
+        let Ok(mut state) = self.try_lock() else {
+            return 0;
+        };
+        let Some((&id, item)) = state.items.first_key_value() else {
+            return 0;
+        };
+        if id >= before || item.epoch > state.completed.load(Ordering::Acquire) {
+            return 0;
+        }
+        let retired = state.remove(id);
+        drop(state);
+        retired.bytes
+    }
     fn evict_oldest(&self) -> bool {
         let item = {
             let mut state = self
@@ -395,5 +409,20 @@ mod tests {
             dropped.load(Ordering::Relaxed),
             "resource should drop with the pool unlocked"
         );
+    }
+    #[test]
+    fn manual_trim_only_releases_completed_older_items() {
+        use crate::resource_scheduler::Reclaim;
+        let pool = Budget::new(Some(32));
+        let key = pool.key();
+        pool.put(key, 0, 8, 123u32);
+        assert_eq!(pool.0.try_trim(u64::MAX), 0);
+        pool.0.lock().unwrap().completed.store(1, Ordering::Release);
+        assert_eq!(pool.0.try_trim(0), 0);
+        let guard = pool.0.lock().unwrap();
+        assert_eq!(pool.0.try_trim(u64::MAX), 0);
+        drop(guard);
+        assert_eq!(pool.0.try_trim(u64::MAX), 8);
+        assert!(!pool.contains(key));
     }
 }

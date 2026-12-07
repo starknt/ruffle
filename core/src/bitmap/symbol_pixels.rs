@@ -71,7 +71,9 @@ impl SymbolImage {
         if let Some(h) = self.view.borrow().as_ref().and_then(Weak::upgrade) {
             return Ok(BitmapHandle(h));
         }
-        let decoded = renderer.decode_bitmap_symbol(self.data.encoded(), self.data.size())?;
+        let decoded = self
+            .data
+            .with_encoded(|source| renderer.decode_bitmap_symbol(source, self.data.size()))?;
         let h = ruffle_memory::SymbolId::enter(self.symbol, || {
             renderer
                 .register_bitmap_with_usage(decoded, ruffle_render::backend::BitmapUsage::Symbol)

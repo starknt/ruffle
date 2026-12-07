@@ -24,14 +24,19 @@ pub trait Reclaim: Send + Sync {
         self.oldest().map(EvictionOrder::Normal)
     }
     fn evict_oldest(&self) -> bool;
+    // Manual release is opt-in. Owners must check both recency and eligibility
+    // under a non-blocking lock, then drop the retired resource outside it.
+    fn try_trim(&self, _before: u64) -> u64 {
+        0
+    }
 }
 struct State {
-    bytes: [u64; 2],
     hooks: Vec<(ReclaimClass, Weak<dyn Reclaim>)>,
 }
 struct Inner {
     limits: [u64; 2],
     clock: AtomicU64,
+    bytes: [AtomicU64; 2],
     state: Mutex<State>,
 }
 #[derive(Clone)]
@@ -47,14 +52,14 @@ pub struct CacheTicket {
     class: ReclaimClass,
     bytes: u64,
 }
+impl CacheTicket {
+    pub(crate) fn bytes(&self) -> u64 {
+        self.bytes
+    }
+}
 impl Drop for CacheTicket {
     fn drop(&mut self) {
-        self.scheduler
-            .0
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .bytes[self.class as usize] -= self.bytes;
+        self.scheduler.0.bytes[self.class as usize].fetch_sub(self.bytes, Ordering::Relaxed);
     }
 }
 impl ResourceScheduler {
@@ -62,21 +67,15 @@ impl ResourceScheduler {
         Self(Arc::new(Inner {
             limits: [idle, cache],
             clock: AtomicU64::new(0),
-            state: Mutex::new(State {
-                bytes: [0, 0],
-                hooks: vec![],
-            }),
+            bytes: Default::default(),
+            state: Mutex::new(State { hooks: vec![] }),
         }))
     }
     pub fn tick(&self) -> u64 {
         self.0.clock.fetch_add(1, Ordering::Relaxed)
     }
     pub fn bytes(&self, class: ReclaimClass) -> u64 {
-        self.0
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .bytes[class as usize]
+        self.0.bytes[class as usize].load(Ordering::Relaxed)
     }
     #[cfg(test)]
     pub(crate) fn live_reclaimers(&self, class: ReclaimClass) -> usize {
@@ -101,15 +100,14 @@ impl ResourceScheduler {
     /// A speculative allocation must yield to the foreground without evicting other owners.
     pub fn admit_optional(&self, class: ReclaimClass, bytes: u64) -> Option<CacheTicket> {
         let index = class as usize;
-        let mut state = self
-            .0
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if bytes > self.0.limits[index].saturating_sub(state.bytes[index]) {
-            return None;
-        }
-        state.bytes[index] += bytes;
+        // The counter is the entire admission invariant. The registry mutex
+        // belongs to weak hooks only and is never required to retire a ticket.
+        let limit = self.0.limits[index];
+        self.0.bytes[index]
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+                used.checked_add(bytes).filter(|&next| next <= limit)
+            })
+            .ok()?;
         Some(CacheTicket {
             scheduler: self.clone(),
             class,
@@ -124,23 +122,12 @@ impl ResourceScheduler {
         }
         let mut exhausted = false;
         loop {
-            let mut state = self
-                .0
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if state.bytes[index] <= limit - bytes {
-                state.bytes[index] += bytes;
-                return Some(CacheTicket {
-                    scheduler: self.clone(),
-                    class,
-                    bytes,
-                });
+            if let Some(ticket) = self.admit_optional(class, bytes) {
+                return Some(ticket);
             }
             if exhausted {
                 return None;
             }
-            drop(state);
             // Even an unsuccessful scan may race a ticket being released.
             exhausted = !self.evict_one(class);
         }
@@ -151,7 +138,7 @@ impl ResourceScheduler {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let initial_bytes = state.bytes[class as usize];
+        let initial_bytes = self.bytes(class);
         let mut hooks: Vec<_> = state
             .hooks
             .iter()
@@ -174,6 +161,22 @@ impl ResourceScheduler {
             }
         }
         false
+    }
+    pub fn trim_one(&self, before: u64) -> u64 {
+        let Ok(state) = self.0.state.try_lock() else {
+            return 0;
+        };
+        let hooks: Vec<_> = state
+            .hooks
+            .iter()
+            .filter_map(|(_, h)| h.upgrade())
+            .collect();
+        drop(state);
+        hooks
+            .iter()
+            .map(|owner| owner.try_trim(before))
+            .find(|&n| n != 0)
+            .unwrap_or(0)
     }
     pub fn reclaim(&self) {
         while self.evict_one(ReclaimClass::Idle) {}
@@ -328,5 +331,21 @@ mod tests {
         let cache = Arc::new(Reentrant(scheduler.clone()));
         scheduler.register(ReclaimClass::Idle, cache.clone());
         assert!(!scheduler.evict_one(ReclaimClass::Idle));
+    }
+    #[test]
+    fn ticket_release_does_not_wait_for_registration() {
+        let scheduler = ResourceScheduler::new(4, 0);
+        let ticket = scheduler.admit(ReclaimClass::Idle, 4).unwrap();
+        let guard = scheduler.0.state.lock().unwrap();
+        let (done, receiver) = std::sync::mpsc::channel();
+        let task = std::thread::spawn(move || {
+            drop(ticket);
+            let _ = done.send(());
+        });
+        let released = receiver.recv_timeout(std::time::Duration::from_secs(1));
+        drop(guard);
+        task.join().unwrap();
+        assert!(released.is_ok());
+        assert_eq!(scheduler.bytes(ReclaimClass::Idle), 0);
     }
 }

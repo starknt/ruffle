@@ -46,7 +46,12 @@ impl PipelineCacheState {
     /// # Safety
     /// The host must reserve `dir` for this installation and control its ancestry,
     /// ACLs and contents across runs. Only this writer may supply snapshot bytes.
-    pub(crate) unsafe fn open(device: &wgpu::Device, dir: &Path, host_abi: &str) -> Self {
+    pub(crate) unsafe fn open(
+        device: &wgpu::Device,
+        dir: &Path,
+        host_abi: &str,
+        budget: Option<ruffle_memory::private_cache::SharedBudget>,
+    ) -> Self {
         let inactive = |status| Self {
             status,
             writer: None,
@@ -77,12 +82,18 @@ impl PipelineCacheState {
                 .and_then(|lock| {
                     lock.try_lock().ok()?;
                     let handle = cache.clone();
+                    let budget = budget.clone();
                     let file = file.clone();
                     Writer::new(move || {
                         let _writer = &lock;
-                        handle
-                            .get_data()
-                            .is_some_and(|data| file.store_budgeted(&data, SNAPSHOT_BUDGET).is_ok())
+                        handle.get_data().is_some_and(|data| match &budget {
+                            Some(host) => host
+                                .publish(&file.path, (data.len() + HEADER_LEN) as u64, &mut || {
+                                    file.store(&data)
+                                })
+                                .is_ok(),
+                            None => file.store_budgeted(&data, SNAPSHOT_BUDGET).is_ok(),
+                        })
                     })
                     .ok()
                 });
@@ -97,6 +108,9 @@ impl PipelineCacheState {
             Ok(data) => {
                 // SAFETY: the host guarantees provenance; load verified this whole snapshot.
                 if let Some(cache) = unsafe { create_cache(device, Some(&data)) } {
+                    if let Some(host) = &budget {
+                        host.hit(&file.path);
+                    }
                     return complete(PipelineCacheStatus::Loaded, cache);
                 }
             }
@@ -510,7 +524,7 @@ mod tests {
             block_on(wgpu::Instance::new(options).request_adapter(&Default::default())).unwrap();
         let (disabled, _) = block_on(adapter.request_device(&Default::default())).unwrap();
         // SAFETY: the test owns the fresh, dedicated storage across all opens.
-        let open = |device, abi| unsafe { PipelineCacheState::open(device, &dir, abi) };
+        let open = |device, abi| unsafe { PipelineCacheState::open(device, &dir, abi, None) };
         let unsupported = open(&disabled, "v1");
         assert_eq!(unsupported.status(), PipelineCacheStatus::Unsupported);
         assert!(!unsupported.flush());

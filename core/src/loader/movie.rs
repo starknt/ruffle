@@ -330,6 +330,10 @@ impl Preparation {
             .reserve(sized.as_ref().map(|payload| payload.decode_peak))
             .await;
         let inline = matches!(self, Self::Inline)
+            && !(input.allows_movie_cache
+                && info.is_none()
+                && budget.cache.is_some()
+                && !use_inline_movie_parse(&url))
             && (use_inline_movie_parse(&url) || (!needs_probe && !kind.is_image()));
         let current = move || {
             if input.abort.as_ref().is_some_and(|read| read.is_aborted()) {

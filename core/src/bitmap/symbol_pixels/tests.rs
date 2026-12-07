@@ -526,14 +526,17 @@ fn source_with_id(id: u16) -> Rc<SymbolImage> {
     encoder.write_all(&[255, 12, 34, 56]).unwrap();
     Rc::new(SymbolImage::new(
         None,
-        CompressedBitmap::Lossless(swf::DefineBitsLossless {
-            version: 2,
-            id,
-            format: swf::BitmapFormat::Rgb32,
-            width: 1,
-            height: 1,
-            data: Borrowed::Owned(encoder.finish().unwrap()),
-        }),
+        CompressedBitmap::lossless(
+            &crate::tag_utils::SwfMovieData::empty(10, None),
+            swf::DefineBitsLossless {
+                version: 2,
+                id,
+                format: swf::BitmapFormat::Rgb32,
+                width: 1,
+                height: 1,
+                data: Borrowed::Owned(encoder.finish().unwrap()),
+            },
+        ),
     ))
 }
 pub(in crate::bitmap) fn grid_renderer() -> TestRenderer {
@@ -1366,9 +1369,11 @@ fn actionscript_pixel_words_have_native_bgra_byte_order() {
 fn independent_symbols_share_compressed_bytes_and_clones_share_decoded_pixels() {
     let left = source();
     let right = source_with_id(2);
-    let address = |s: &SymbolImage| match s.data.encoded() {
-        ruffle_render::bitmap::EncodedBitmap::Lossless(tag) => tag.data.as_ptr(),
-        _ => unreachable!(),
+    let address = |s: &SymbolImage| {
+        s.data.with_encoded(|source| match source {
+            ruffle_render::bitmap::EncodedBitmap::Lossless(tag) => tag.data.as_ptr(),
+            _ => unreachable!(),
+        })
     };
     assert_eq!(address(&left), address(&right));
     let a = Pixels::symbol(left.clone());

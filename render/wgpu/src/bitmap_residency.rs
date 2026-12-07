@@ -299,6 +299,35 @@ impl<T> State<T> {
         } else {
             self.probation.pop_lru()?
         };
+        Some(self.retire(entry))
+    }
+
+    fn trim(&mut self, before: u64) -> Option<Entry<T>> {
+        // A recorded draw can pin the LRU tail. Leave its order intact and
+        // consider the remaining cold prefix (at most ENTRY_LIMIT entries).
+        for protected in [false, true] {
+            let entries = if protected {
+                &mut self.protected
+            } else {
+                &mut self.probation
+            };
+            let key = entries
+                .iter()
+                .rev()
+                .take_while(|(_, e)| e.touched < before)
+                .find_map(|(key, e)| (Arc::strong_count(&e.handle) == 1).then_some(*key));
+            if let Some(key) = key {
+                let entry = entries.pop(&key)?;
+                if protected {
+                    self.stats.protected_bytes -= entry.bytes;
+                }
+                return Some(self.retire(entry));
+            }
+        }
+        None
+    }
+
+    fn retire(&mut self, entry: Entry<T>) -> Entry<T> {
         self.stats.retained_bytes -= entry.bytes;
         self.stats.retained_entries -= 1;
         self.stats.evictions += 1;
@@ -313,10 +342,19 @@ impl<T> State<T> {
                     },
                 );
         }
-        Some(entry)
+        entry
     }
 }
 impl<T: Send + Sync> Reclaim for Mutex<State<T>> {
+    fn try_trim(&self, before: u64) -> u64 {
+        // Releasing the last view may re-enter the resource scheduler.
+        let retired = self
+            .try_lock()
+            .ok()
+            .and_then(|mut state| state.trim(before));
+        retired.map_or(0, |entry| entry.bytes)
+    }
+
     fn oldest(&self) -> Option<u64> {
         self.eviction_order().map(|order| match order {
             EvictionOrder::Normal(tick) | EvictionOrder::RecentlyReused(tick) => tick,
@@ -345,6 +383,31 @@ mod tests {
     struct Image;
     fn image() -> Arc<Image> {
         Arc::new(Image)
+    }
+
+    #[test]
+    fn trim_skips_live_and_new_views_without_hiding_other_cold_uploads() {
+        let cache = BitmapResidency::new(256);
+        let command = image();
+        cache.retain(&command, 16);
+        let stale = image();
+        let weak = Arc::downgrade(&stale);
+        cache.retain(&stale, 64);
+        drop(stale);
+        let touched = image();
+        cache.retain(&touched, 32);
+        let before = cache.scheduler.tick();
+        cache.retain(&touched, 32);
+        drop(touched);
+        cache.retain(&image(), 8);
+        assert_eq!(cache.scheduler.trim_one(before), 64);
+        assert!(weak.upgrade().is_none());
+        assert_eq!(cache.scheduler.trim_one(before), 0);
+        assert_eq!(cache.scheduler.bytes(ReclaimClass::Cache), 56);
+        assert_eq!(cache.stats().retained_entries, 3);
+        drop(command);
+        assert_eq!(cache.scheduler.trim_one(before), 16);
+        assert_eq!(cache.stats().evictions, 2);
     }
 
     #[test]
@@ -427,6 +490,34 @@ mod tests {
             },
             content: ruffle_memory::ContentId([3; 32]),
         }
+    }
+
+    #[test]
+    fn trim_respects_a_busy_owner_and_refunds_protected_entries_once() {
+        let cache = BitmapResidency::with_scheduler(
+            16,
+            ResourceScheduler::new(0, 16),
+            ResidencyPolicy::Segmented,
+        );
+        let handle = image();
+        let key = symbol(1);
+        let id = Arc::as_ptr(&handle) as usize;
+        cache.retain_symbol(&handle, 4, Some(&key));
+        cache.begin_frame();
+        cache.retain_symbol(&handle, 4, Some(&key));
+        let before = cache.scheduler.tick();
+        assert_eq!(cache.stats().protected_bytes, 4);
+        drop(handle);
+        {
+            let _guard = cache.state.lock().unwrap();
+            assert_eq!(cache.scheduler.trim_one(before), 0);
+        }
+        assert_eq!(cache.scheduler.trim_one(before), 4);
+        assert!(cache.was_evicted(&key, id));
+        assert_eq!(cache.stats().protected_bytes, 0);
+        assert_eq!(cache.stats().retained_bytes, 0);
+        assert_eq!(cache.scheduler.bytes(ReclaimClass::Cache), 0);
+        assert_eq!(cache.scheduler.trim_one(before), 0);
     }
 
     #[test]

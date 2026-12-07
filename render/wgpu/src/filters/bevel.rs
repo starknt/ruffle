@@ -112,7 +112,7 @@ impl BevelFilter {
         })
     }
 
-    fn pipeline(
+    pub(crate) fn pipeline(
         &self,
         descriptors: &Descriptors,
         msaa_sample_count: u32,

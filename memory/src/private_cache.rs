@@ -176,3 +176,24 @@ fn is_link(metadata: &Metadata) -> bool {
         metadata.is_symlink()
     }
 }
+
+/// Optional host-wide admission for immutable files. The host serializes
+/// publication across processes. A denied write must leave playback unaffected.
+pub trait DiskBudget: std::fmt::Debug + Send + Sync {
+    /// Only public, immutable responses may share derived movies across data roots.
+    fn allows_movie(&self, _url: &str) -> bool {
+        false
+    }
+
+    fn publish(
+        &self,
+        path: &Path,
+        bytes: u64,
+        write: &mut dyn FnMut() -> io::Result<()>,
+    ) -> io::Result<()>;
+
+    /// A successful, validated read. Rendering callers must never block here.
+    fn hit(&self, path: &Path);
+}
+
+pub type SharedBudget = std::sync::Arc<dyn DiskBudget>;

@@ -22,8 +22,11 @@ const BUDGET: u64 = if cfg!(target_os = "android") {
 };
 pub(crate) struct MeshCache(Files);
 impl MeshCache {
-    pub fn from_env(dir: &Path) -> Option<Self> {
-        Files::open(dir, "meshes-v1", "RUFFLE_STATIC_MESH_CACHE", BUDGET).map(Self)
+    pub fn from_env(
+        dir: &Path,
+        host: Option<ruffle_memory::private_cache::SharedBudget>,
+    ) -> Option<Self> {
+        Files::open(dir, "meshes-v1", "RUFFLE_STATIC_MESH_CACHE", BUDGET, host).map(Self)
     }
     pub fn stats(&self) -> (u64, u64) {
         self.0.stats()
@@ -42,7 +45,7 @@ impl MeshCache {
         if let Ok(data) = file.load_bounded(MAX_FILE.min(budget / 2))
             && let Some(mesh) = unpack(&data, budget.saturating_sub(data.len() as u64))
         {
-            self.0.note(true);
+            self.0.hit(&file);
             return Ok(mesh);
         }
         self.0.note(false);

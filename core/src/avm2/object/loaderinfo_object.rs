@@ -361,6 +361,10 @@ impl<'gc> LoaderInfoObject<'gc> {
             }
             loader.remove_child(context, child);
             if !child.is_on_stage(context) {
+                // Only an activity signal. A script can still hold the movie or
+                // some of its symbols, so these bytes are not a release credit.
+                let unloaded = &mut context.load_manager.unloaded_movie_bytes;
+                *unloaded = unloaded.saturating_add(child.movie().data().len() as u64);
                 for_each_detached_bitmap(child, |data| data.release_display_texture(context));
             }
         }

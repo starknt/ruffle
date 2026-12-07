@@ -232,6 +232,7 @@ pub struct LoadManager<'gc> {
     pending_imports: VecDeque<MovieClip<'gc>>,
     active_reads: Vec<ActiveRead<'gc>>,
     next_read: u64,
+    pub(crate) unloaded_movie_bytes: u64,
     session_generation: u64,
     #[collect(require_static)]
     root_tasks: RootTaskChannel,
@@ -275,9 +276,14 @@ impl<'gc> LoadManager<'gc> {
             pending_imports: VecDeque::new(),
             active_reads: Vec::new(),
             next_read: 0,
+            unloaded_movie_bytes: 0,
             movie_budgets: MovieBudgets::default(),
             root_read: None,
         }
+    }
+
+    pub fn set_movie_cache(&mut self, cache: ruffle_common::tag_utils::MovieCache) {
+        self.movie_budgets.cache = Some(cache);
     }
 
     pub fn set_movie_cache_directory(&mut self, directory: &std::path::Path, budget: u64) {

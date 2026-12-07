@@ -114,6 +114,10 @@ impl Input {
 }
 
 struct Page {
+    // Reverse index: only touch slots in the retired page and the moved tail.
+    keys: Vec<TileKey>,
+    last_use: u64,
+    hits: u64,
     texture: Texture,
     _budget: CacheTicket,
 }
@@ -129,7 +133,7 @@ impl Page {
         let texture_bytes = u64::from(PAGE_SIDE) * u64::from(PAGE_SIDE) * 4;
         let metadata = SLOTS_PER_PAGE
             * (size_of::<Input<Vec<FilterKey>>>()
-                + size_of::<TileKey>()
+                + 2 * size_of::<TileKey>()
                 + MAX_FILTERS * size_of::<FilterKey>()
                 + 128);
         let Some(ticket) =
@@ -152,6 +156,9 @@ impl Page {
             view_formats: &[],
         })?;
         Ok(texture.map(|texture| Self {
+            keys: Vec::with_capacity(SLOTS_PER_PAGE),
+            last_use: scheduler.tick(),
+            hits: 0,
             texture,
             _budget: ticket,
         }))
@@ -161,15 +168,80 @@ impl Page {
 struct Atlas {
     pages: Vec<Page>,
     slots: LruCache<TileKey, (Input<Vec<FilterKey>>, usize, u64)>,
-    last_use: u64,
+}
+
+impl Atlas {
+    fn evict_page(&mut self) -> Option<Page> {
+        let (index, _) = self
+            .pages
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, p)| (p.last_use, p.hits))?;
+        let retired = self.pages.swap_remove(index);
+        for key in &retired.keys {
+            self.slots.pop(key);
+        }
+        if let Some(moved) = self.pages.get(index) {
+            for (offset, key) in moved.keys.iter().enumerate() {
+                self.slots.peek_mut(key).expect("resident tile").1 =
+                    index * SLOTS_PER_PAGE + offset;
+            }
+        }
+        Some(retired)
+    }
+
+    fn allocate_slot(&mut self, key: TileKey) -> usize {
+        if let Some((_, slot, _)) = self.slots.pop(&key) {
+            return slot;
+        }
+        if let Some((index, page)) = self
+            .pages
+            .iter_mut()
+            .enumerate()
+            .find(|(_, page)| page.keys.len() < SLOTS_PER_PAGE)
+        {
+            let slot = index * SLOTS_PER_PAGE + page.keys.len();
+            page.keys.push(key);
+            return slot;
+        }
+        let slot = self.slots.pop_lru().expect("full atlas").1.1;
+        self.pages[slot / SLOTS_PER_PAGE].keys[slot % SLOTS_PER_PAGE] = key;
+        slot
+    }
 }
 
 impl Reclaim for Mutex<Option<Atlas>> {
     fn oldest(&self) -> Option<u64> {
-        self.lock().as_ref().map(|a| a.last_use)
+        self.lock().as_ref()?.pages.iter().map(|p| p.last_use).min()
+    }
+    fn try_trim(&self, before: u64) -> u64 {
+        let Some(mut state) = self.try_lock() else {
+            return 0;
+        };
+        let Some(atlas) = state.as_mut() else {
+            return 0;
+        };
+        if !atlas.pages.iter().any(|p| p.last_use < before) {
+            return 0;
+        }
+        let retired = atlas.evict_page();
+        if atlas.pages.is_empty() {
+            *state = None;
+        }
+        drop(state);
+        retired.map_or(0, |page| page._budget.bytes())
     }
     fn evict_oldest(&self) -> bool {
-        self.lock().take().is_some()
+        let mut state = self.lock();
+        let Some(atlas) = state.as_mut() else {
+            return false;
+        };
+        let page = atlas.evict_page();
+        if atlas.pages.is_empty() {
+            *state = None;
+        }
+        drop(state);
+        page.is_some()
     }
 }
 
@@ -203,8 +275,8 @@ impl FilteredTiles {
         } else {
             self.quiet = self.quiet.saturating_add(1);
         }
-        if self.quiet == QUIET_FRAMES {
-            self.atlas.lock().take();
+        if self.quiet >= QUIET_FRAMES {
+            self.atlas.evict_oldest();
         }
         self.draws = 0;
         self.attempted_page = false;
@@ -233,7 +305,9 @@ impl FilteredTiles {
             wgpu::Origin3d::ZERO,
             input.draw.key.size,
         );
-        atlas.last_use = self.scheduler.tick();
+        let page = &mut atlas.pages[*slot / SLOTS_PER_PAGE];
+        page.last_use = self.scheduler.tick();
+        page.hits = page.hits.saturating_add(1);
         Some(*id)
     }
 
@@ -264,7 +338,6 @@ impl FilteredTiles {
                     .get_or_insert_with(|| Atlas {
                         pages: Vec::new(),
                         slots: LruCache::unbounded(),
-                        last_use: self.scheduler.tick(),
                     })
                     .pages
                     .push(page);
@@ -273,13 +346,7 @@ impl FilteredTiles {
         let Some(atlas) = state.as_mut() else {
             return Ok(None);
         };
-        let slot = if let Some((_, slot, _)) = atlas.slots.pop(&key) {
-            slot
-        } else if atlas.slots.len() == atlas.pages.len() * SLOTS_PER_PAGE {
-            atlas.slots.pop_lru().unwrap().1.1
-        } else {
-            atlas.slots.len()
-        };
+        let slot = atlas.allocate_slot(key);
         copy(
             encoder,
             source,
@@ -294,7 +361,7 @@ impl FilteredTiles {
             .checked_add(1)
             .expect("tile identity exhausted");
         atlas.slots.put(key, (input.into_stored(), slot, id));
-        atlas.last_use = self.scheduler.tick();
+        atlas.pages[slot / SLOTS_PER_PAGE].last_use = self.scheduler.tick();
         Ok(Some(id))
     }
 }
@@ -307,8 +374,8 @@ fn origin(slot: usize) -> wgpu::Origin3d {
     }
 }
 
-#[test]
-fn equal_tile_hashes_still_compare_the_entire_filter_chain() {
+#[cfg(test)]
+fn test_input(last_bias: f32) -> Input {
     let resource = ResourceVersion {
         key: crate::render_snapshot::ResourceKey::Recipe {
             device: 1,
@@ -316,7 +383,7 @@ fn equal_tile_hashes_still_compare_the_entire_filter_chain() {
         },
         version: 1,
     };
-    let query = |last_bias: f32| Input {
+    Input {
         draw: TileDraw {
             key: TileKey {
                 resource,
@@ -338,7 +405,12 @@ fn equal_tile_hashes_still_compare_the_entire_filter_chain() {
             filter.matrix[4] = bias;
             FilterKey::Matrix(filter)
         })),
-    };
+    }
+}
+
+#[test]
+fn equal_tile_hashes_still_compare_the_entire_filter_chain() {
+    let query = test_input;
     let stored = query(0.0).into_stored();
     assert!(query(0.0).matches(&stored));
     assert!(!query(128.0).matches(&stored));
@@ -384,4 +456,43 @@ mod tests {
         let hash = fnv::FnvBuildHasher::default();
         assert_eq!(hash.hash_one(&a), hash.hash_one(&b));
     }
+}
+
+#[test]
+#[ignore = "requires a Vulkan adapter"]
+fn pressure_evicts_one_page_not_the_whole_atlas() {
+    let device = crate::gpu_resources::tests::device(64 << 20);
+    let scheduler = ResourceScheduler::new(0, 32 << 20);
+    let tiles = FilteredTiles::new(&scheduler);
+    let pages = (0..2)
+        .map(|_| Page::try_new(&device, &scheduler).unwrap().unwrap())
+        .collect();
+    let mut atlas = Atlas {
+        pages,
+        slots: LruCache::unbounded(),
+    };
+    let mut key = test_input(0.0).draw.key;
+    for index in 0..=SLOTS_PER_PAGE {
+        let mut input = test_input(0.);
+        input.draw.key.translation[0] = index as i32;
+        key = input.draw.key;
+        let slot = atlas.allocate_slot(key);
+        atlas
+            .slots
+            .put(key, (input.into_stored(), slot, index as u64));
+    }
+    *tiles.atlas.lock() = Some(atlas);
+    let before = scheduler.bytes(ReclaimClass::Cache);
+    assert!(scheduler.evict_one(ReclaimClass::Cache));
+    assert_eq!(scheduler.bytes(ReclaimClass::Cache), before / 2);
+    {
+        let mut state = tiles.atlas.lock();
+        let atlas = state.as_mut().unwrap();
+        assert_eq!(atlas.slots.len(), 1);
+        assert_eq!(atlas.slots.peek(&key).unwrap().1, 0);
+        assert_eq!(atlas.slots.peek(&key).unwrap().2, SLOTS_PER_PAGE as u64);
+        assert_eq!(atlas.allocate_slot(test_input(0.).draw.key), 1);
+    }
+    assert!(scheduler.evict_one(ReclaimClass::Cache));
+    assert_eq!(scheduler.bytes(ReclaimClass::Cache), 0);
 }

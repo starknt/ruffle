@@ -1,13 +1,18 @@
 //! Verified FWS mappings. The caller grants disk eligibility only after fetching the original bytes.
 use super::*;
 use ruffle_memory::private_cache::{
-    check_ancestry, check_private_dir, check_private_file, open_private_read, private_dir,
-    private_lock,
+    SharedBudget, check_ancestry, check_private_dir, check_private_file, open_private_read,
+    private_dir, private_lock,
 };
 use std::{
+    collections::{HashMap, VecDeque},
     fs,
     io::{self, Read, Write},
     path::{Path, PathBuf},
+    sync::{
+        Mutex, Weak,
+        atomic::{AtomicU64, Ordering::Relaxed},
+    },
 };
 
 const PREFIX: u64 = 72;
@@ -15,13 +20,87 @@ const MAGIC: &[u8; 8] = b"RFLSWF01";
 const MAX_FILE: usize = 64 << 20;
 const BUDGET: u64 = 256 << 20;
 
+const RECENT_FILES: usize = 512;
+type Prepared = (HeaderExt, Weak<MovieBytes>);
+type Slot = Arc<Mutex<Option<Prepared>>>;
+
+#[derive(Default, Debug)]
+struct Index {
+    slots: HashMap<ContentId, Slot>,
+    order: VecDeque<ContentId>,
+}
+
+#[derive(Default, Debug)]
+struct Recent {
+    index: Mutex<Index>,
+    live: AtomicU64,
+    mapped: AtomicU64,
+    decoded: AtomicU64,
+    saved_bytes: AtomicU64,
+    invalidated: AtomicU64,
+}
+
+#[derive(Default, Clone, Copy, Debug)]
+pub struct MovieCacheStats {
+    pub memory_hits: u64,
+    pub disk_hits: u64,
+    pub decodes: u64,
+    pub reused_bytes: u64,
+    pub expired: u64,
+}
+
+impl Recent {
+    fn slot(&self, key: ContentId) -> Slot {
+        let mut index = self.index.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(slot) = index.slots.get(&key) {
+            return slot.clone();
+        }
+        if index.slots.len() >= RECENT_FILES {
+            // Skip entries still in preparation. In overload, bypass the index.
+            let Some(at) = index
+                .order
+                .iter()
+                .position(|k| Arc::strong_count(&index.slots[k]) == 1)
+            else {
+                return Slot::default();
+            };
+            let old = index.order.remove(at).unwrap();
+            index.slots.remove(&old);
+        }
+        index.order.push_back(key);
+        index.slots.entry(key).or_default().clone()
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct MovieCache {
     directory: PathBuf,
     budget: u64,
+    host: Option<SharedBudget>,
+    recent: Arc<Recent>,
 }
 
 impl MovieCache {
+    pub fn managed(directory: &Path, host: SharedBudget) -> io::Result<Self> {
+        Ok(Self {
+            directory: private_dir(directory)?,
+            budget: MAX_FILE as u64 + PREFIX,
+            host: Some(host),
+            recent: Arc::default(),
+        })
+    }
+
+    pub fn stats(&self) -> MovieCacheStats {
+        let r = &self.recent;
+        MovieCacheStats {
+            memory_hits: r.live.load(Relaxed),
+            disk_hits: r.mapped.load(Relaxed),
+            decodes: r.decoded.load(Relaxed),
+            reused_bytes: r.saved_bytes.load(Relaxed),
+            expired: r.invalidated.load(Relaxed),
+        }
+    }
+
     pub fn open(directory: &Path) -> io::Result<Self> {
         Self::open_with_budget(directory, BUDGET)
     }
@@ -29,6 +108,8 @@ impl MovieCache {
         let cache = Self {
             directory: private_dir(directory)?,
             budget: budget.min(BUDGET),
+            host: None,
+            recent: Arc::default(),
         };
         let lock = private_lock(&cache.directory.join("budget.lock"))?;
         lock.lock()?;
@@ -97,10 +178,43 @@ impl MovieCache {
             return SwfMovieData::from_data(source, url, loader_url, None)
                 .map(|m| m.with_shared_bytes(true));
         }
+        // Do not promote local file inputs into an installation-wide public cache.
+        if self
+            .host
+            .as_ref()
+            .is_some_and(|host| !host.allows_movie(&url))
+        {
+            return SwfMovieData::from_data(source, url, loader_url, None)
+                .map(|m| m.with_shared_bytes(true));
+        }
         let key = ContentId::from_parts(&[MAGIC, source]);
+        let slot = self.recent.slot(key);
+        // Only contenders for this exact source wait, on the preparation pool.
+        // The shared index is never held during disk I/O or decoding.
+        let mut prepared = slot.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((header, weak)) = prepared.as_ref() {
+            if let Some(file) = weak.upgrade() {
+                self.recent.live.fetch_add(1, Relaxed);
+                self.recent.saved_bytes.fetch_add(length as u64, Relaxed);
+                return Ok(SwfMovieData::from_backing(
+                    header.clone(),
+                    file,
+                    url,
+                    loader_url,
+                    None,
+                    source.len(),
+                ));
+            }
+            self.recent.invalidated.fetch_add(1, Relaxed);
+        }
         let name: String = key.0.iter().map(|b| format!("{b:02x}")).collect();
         let path = self.directory.join(name).with_extension("fws");
         if let Some((header, backing)) = self.read(&path, source, length, key) {
+            *prepared = Some((header.clone(), Arc::downgrade(&backing)));
+            self.recent.mapped.fetch_add(1, Relaxed);
+            if let Some(host) = &self.host {
+                host.hit(&path);
+            }
             return Ok(SwfMovieData::from_backing(
                 header,
                 backing,
@@ -110,13 +224,55 @@ impl MovieCache {
                 source.len(),
             ));
         }
+        self.recent.decoded.fetch_add(1, Relaxed);
         let movie = SwfMovieData::from_data(source, url, loader_url, None)?.with_shared_bytes(true);
         if let Some(file) = movie.shared_file()
             && file.file().len() == length
         {
+            *prepared = Some((movie.header().clone(), Arc::downgrade(&file)));
             let _ = self.write(&path, key, file.file());
         }
         Ok(movie)
+    }
+
+    /// Move only a verified mapping paired with already validated public source
+    /// bytes. A failed or refused publish leaves the legacy copy intact.
+    pub fn import_verified(&self, old: &Path, url: &str, source: &[u8]) -> io::Result<bool> {
+        if !self
+            .host
+            .as_ref()
+            .is_some_and(|host| host.allows_movie(url))
+            || !old.try_exists()?
+            || old == self.directory
+            || source.len() < 8
+            || source[3] == 0
+        {
+            return Ok(false);
+        }
+        let length = u32::from_le_bytes(source[4..8].try_into().unwrap()) as usize;
+        if !(64 * 1024..=MAX_FILE).contains(&length) {
+            return Ok(false);
+        }
+        Self::check_dir(old)?;
+        let key = ContentId::from_parts(&[MAGIC, source]);
+        let name: String = key.0.iter().map(|b| format!("{b:02x}")).collect();
+        let path = old.join(&name).with_extension("fws");
+        if !path.try_exists()? {
+            return Ok(false);
+        }
+        let lock = private_lock(&old.join("budget.lock"))?;
+        lock.try_lock().map_err(io::Error::from)?;
+        let (_, backing) = self
+            .read(&path, source, length, key)
+            .ok_or(io::ErrorKind::InvalidData)?;
+        self.write(
+            &self.directory.join(name).with_extension("fws"),
+            key,
+            backing.file(),
+        )?;
+        drop(backing);
+        fs::remove_file(path)?;
+        Ok(true)
     }
 
     fn read(
@@ -126,7 +282,7 @@ impl MovieCache {
         length: usize,
         key: ContentId,
     ) -> Option<(HeaderExt, Arc<MovieBytes>)> {
-        Self::check_dir(&self.directory).ok()?;
+        Self::check_dir(path.parent()?).ok()?;
         let mut file = open_private_read(path).ok()?;
         if file.metadata().ok()?.len() != PREFIX + length as u64 {
             return None;
@@ -197,12 +353,24 @@ impl MovieCache {
         }
         let lock = private_lock(&self.directory.join("budget.lock"))?;
         lock.try_lock().map_err(io::Error::from)?;
-        self.trim(Some(path), incoming)?;
+        if self.host.is_none() {
+            self.trim(Some(path), incoming)?;
+        }
         let mut temp = ruffle_memory::private_cache::private_tempfile(&self.directory)?;
         temp.write_all(MAGIC)?;
         temp.write_all(&key.0)?;
         temp.write_all(&ContentId::from_parts(&[&key.0, bytes]).0)?;
         temp.write_all(bytes)?;
+        if let Some(host) = &self.host {
+            let mut pending = Some(temp);
+            return host.publish(path, incoming, &mut || {
+                pending
+                    .take()
+                    .ok_or(io::ErrorKind::InvalidInput)?
+                    .persist(path)?;
+                Ok(())
+            });
+        }
         temp.persist(path)?;
         Ok(())
     }

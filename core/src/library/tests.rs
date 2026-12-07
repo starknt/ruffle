@@ -190,7 +190,7 @@ fn placed_lossless_bitmaps_materialize_pixels_on_access_and_detach_on_write() {
                 data: encoded.into(),
             };
             let character =
-                BitmapCharacter::new(movie.symbol_id(7), CompressedBitmap::Lossless(tag));
+                BitmapCharacter::new(movie.symbol_id(7), CompressedBitmap::lossless(&movie, tag));
             assert!(library.register_character(7, Character::Bitmap(Gc::new(mc, character))));
             let copies: Vec<_> = (0..64)
                 .map(|_| {
@@ -260,7 +260,7 @@ fn placed_gif_uses_the_decoded_frame_dimensions() {
         // The logical screen is 3 × 2, but its single image occupies just one pixel.
         let gif = b"GIF89a\x03\0\x02\0\x80\0\0\xff\0\0\0\0\0\x2c\0\0\0\0\x01\0\x01\0\0\x02\x02\x44\x01\0\x3b";
         let source = CompressedBitmap::Jpeg {
-            data: gif.to_vec(),
+            data: gif.to_vec().into(),
             alpha: None,
             width: 3,
             height: 2,

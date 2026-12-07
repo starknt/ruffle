@@ -14,7 +14,7 @@ pub type SwfStream<'a> = swf::read::Reader<'a>;
 
 mod cache;
 mod lifetime;
-pub use cache::MovieCache;
+pub use cache::{MovieCache, MovieCacheStats};
 
 /// A shared pointer to a `SwfMovieData`.
 #[derive(Clone, Collect, Copy, Debug)]
@@ -181,7 +181,80 @@ impl std::ops::Deref for MovieBytes {
         &self.file()[self.tags_offset..]
     }
 }
+/// Owned compressed bytes for a single embedded bitmap. A surviving symbol
+/// must not keep its parent movie, the rest of the mapping, or an open file.
+#[derive(Clone, Debug)]
+pub struct BitmapPayload(BitmapStorage);
+
+#[derive(Clone, Debug)]
+enum BitmapStorage {
+    Heap(Vec<u8>),
+    Mapped(Arc<(memmap2::Mmap, MemoryLease)>),
+}
+
+impl From<Vec<u8>> for BitmapPayload {
+    fn from(bytes: Vec<u8>) -> Self {
+        Self(BitmapStorage::Heap(bytes))
+    }
+}
+
+impl Deref for BitmapPayload {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        match &self.0 {
+            BitmapStorage::Heap(v) => v,
+            BitmapStorage::Mapped(view) => &view.0,
+        }
+    }
+}
+
+impl BitmapPayload {
+    /// File mappings have their own lease and are excluded from encoded heap bytes.
+    pub fn heap_capacity(&self) -> usize {
+        match &self.0 {
+            BitmapStorage::Heap(v) => v.capacity(),
+            BitmapStorage::Mapped(_) => 0,
+        }
+    }
+}
+
 impl MovieBytes {
+    fn map_bitmap(&self, data: &[u8]) -> Option<BitmapPayload> {
+        // Small tags are cheaper to copy than to give their own VM area.
+        if data.len() < 64 * 1024 {
+            return None;
+        }
+        let mapping = self.mapping.as_ref()?;
+        let start = data
+            .as_ptr()
+            .addr()
+            .checked_sub(mapping.view.as_ptr().addr())?;
+        if start < self.tags_offset || start.checked_add(data.len())? > mapping.view.len() {
+            return None;
+        }
+        let offset = mapping.offset.checked_add(start as u64)?;
+        // SAFETY: use the same open file as the verified read-only FWS mapping.
+        // It is either a private temporary file or an immutable cache entry
+        // published by atomic replacement. The tag lies entirely in that view.
+        let view = unsafe {
+            memmap2::MmapOptions::new()
+                .offset(offset)
+                .len(data.len())
+                .map(&mapping.file)
+        }
+        .ok()?;
+        let lease = self
+            .charge
+            .scope()
+            .manager()
+            .shared()
+            .track(MemoryKind::MappedFile, view.len() as u64);
+        Some(BitmapPayload(BitmapStorage::Mapped(Arc::new((
+            view, lease,
+        )))))
+    }
+
     pub fn file(&self) -> &[u8] {
         if let Some(m) = &self.mapping {
             return &m.view;
@@ -541,6 +614,17 @@ impl SwfMovieData {
         });
         self
     }
+    /// Retain only the encoded tag. Owned (e.g. repaired JPEG) data is moved
+    /// as-is, and any unavailable or unrelated mapping falls back to a copy.
+    pub fn bitmap_payload(&self, bytes: std::borrow::Cow<'_, [u8]>) -> BitmapPayload {
+        if let std::borrow::Cow::Borrowed(data) = &bytes
+            && let Some(payload) = self.data.map_bitmap(data)
+        {
+            return payload;
+        }
+        bytes.into_owned().into()
+    }
+
     pub fn shared_file(&self) -> Option<Arc<MovieBytes>> {
         (self.data.tags_offset > 0).then(|| self.data.clone())
     }

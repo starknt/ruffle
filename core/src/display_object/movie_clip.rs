@@ -74,7 +74,7 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::rc::{Rc, Weak};
 use swf::extensions::ReadSwfExt;
-use swf::{ClipEventFlag, DefineBitsLossless, FrameLabelData, TagCode, UTF_8};
+use swf::{ClipEventFlag, FrameLabelData, TagCode, UTF_8};
 
 use super::BitmapClass;
 use super::interactive::Avm2MousePick;
@@ -3967,22 +3967,16 @@ impl<'gc, 'a> MovieClipShared<'gc> {
         version: u8,
     ) -> Result<(), Error> {
         let define_bits_lossless = reader.read_define_bits_lossless(version)?;
+        let id = define_bits_lossless.id;
         let bitmap = Gc::new(
             context.gc(),
             BitmapCharacter::new(
                 self.movie().symbol_id(define_bits_lossless.id),
-                CompressedBitmap::Lossless(DefineBitsLossless {
-                    id: define_bits_lossless.id,
-                    format: define_bits_lossless.format,
-                    width: define_bits_lossless.width,
-                    height: define_bits_lossless.height,
-                    version: define_bits_lossless.version,
-                    data: Cow::Owned(define_bits_lossless.data.into_owned()),
-                }),
+                CompressedBitmap::lossless(&self.movie(), define_bits_lossless),
             ),
         );
         self.library_mut(context)
-            .register_character(define_bits_lossless.id, Character::Bitmap(bitmap));
+            .register_character(id, Character::Bitmap(bitmap));
         Ok(())
     }
 
@@ -4097,15 +4091,14 @@ impl<'gc, 'a> MovieClipShared<'gc> {
         let mut library = self.library_mut(context);
         let (id, jpeg_data) = reader.read_define_bits()?;
         let jpeg_tables = library.jpeg_tables();
-        let jpeg_data =
-            ruffle_render::utils::glue_tables_to_jpeg(jpeg_data, jpeg_tables).into_owned();
+        let jpeg_data = ruffle_render::utils::glue_tables_to_jpeg(jpeg_data, jpeg_tables);
         let (width, height) = ruffle_render::utils::decode_define_bits_jpeg_dimensions(&jpeg_data)?;
         let bitmap = Character::Bitmap(Gc::new(
             mc,
             BitmapCharacter::new(
                 self.movie().symbol_id(id),
                 CompressedBitmap::Jpeg {
-                    data: jpeg_data,
+                    data: self.movie().bitmap_payload(jpeg_data),
                     alpha: None,
                     width,
                     height,
@@ -4129,7 +4122,7 @@ impl<'gc, 'a> MovieClipShared<'gc> {
             BitmapCharacter::new(
                 self.movie().symbol_id(id),
                 CompressedBitmap::Jpeg {
-                    data: jpeg_data.to_owned(),
+                    data: self.movie().bitmap_payload(Cow::Borrowed(jpeg_data)),
                     alpha: None,
                     width,
                     height,
@@ -4155,8 +4148,8 @@ impl<'gc, 'a> MovieClipShared<'gc> {
             BitmapCharacter::new(
                 self.movie().symbol_id(jpeg.id),
                 CompressedBitmap::Jpeg {
-                    data: jpeg.data.to_owned(),
-                    alpha: Some(jpeg.alpha_data.to_owned()),
+                    data: self.movie().bitmap_payload(Cow::Borrowed(jpeg.data)),
+                    alpha: Some(self.movie().bitmap_payload(Cow::Borrowed(jpeg.alpha_data))),
                     width,
                     height,
                 },

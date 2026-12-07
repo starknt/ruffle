@@ -42,6 +42,7 @@ pub struct Descriptors {
     pub(crate) compute_filters: bool,
     pub(crate) bitmap_residency_policy: crate::bitmap_residency::ResidencyPolicy,
     pub(crate) filter_cache_writeback: FilterCacheWriteback,
+    pub(crate) parallel_stage_encoding: bool,
     pub(crate) draw_filter_output: bool,
     pub backend: Backend,
     pub queue: crate::gpu_resources::Queue,
@@ -75,6 +76,94 @@ impl Debug for Descriptors {
 }
 
 impl Descriptors {
+    /// One startup pass on the measured threaded stage. Reuse the exact cells
+    /// that drawing uses, without submitting any work or holding a renderer alive.
+    pub fn prepare_interactive_stage(self: &Arc<Self>, samples: u32) {
+        if AdapterProfile::for_adapter(&self.adapter.get_info()) != AdapterProfile::Rtx5060Laptop
+            || samples != 4
+            || self.device.pipeline_history_mode() == "consume"
+            || std::env::var_os("RUFFLE_COLD_PIPELINES").is_some_and(|v| v != "1")
+            || ![
+                wgpu::TextureFormat::Rgba8Unorm,
+                wgpu::TextureFormat::Bgra8Unorm,
+            ]
+            .into_iter()
+            .all(|format| {
+                crate::utils::stage_sample_count_supported(&self.adapter, format, samples)
+            })
+        {
+            return;
+        }
+        let weak = Arc::downgrade(self);
+        let _ = std::thread::Builder::new()
+            .name("wgpu-stage-warm".into())
+            .spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(350));
+                let _ = Self::prepare_common_pipelines(&weak, samples, || {
+                    std::thread::sleep(std::time::Duration::from_millis(90));
+                    true
+                });
+            });
+    }
+
+    pub(crate) fn prepare_common_pipelines(
+        weak: &std::sync::Weak<Self>,
+        samples: u32,
+        mut next: impl FnMut() -> bool,
+    ) -> Result<(), crate::gpu_runtime::RenderFailure> {
+        use crate::blend::TrivialBlend;
+        use crate::surface::mask::MaskMode;
+        use wgpu::TextureFormat::{Bgra8Unorm as Bgra, Rgba8Unorm as Rgba};
+
+        // The filtered sources are single-sample. BitmapData uses BGRA and
+        // the stage uses RGBA. No movie data or per-session bindings are kept.
+        type Step = fn(&Descriptors, u32) -> Result<(), crate::gpu_runtime::RenderFailure>;
+        const STEPS: &[Step] = &[
+            |d, _| d.filters.blur.pipeline(d, 1, Rgba).map(|_| ()),
+            |d, _| d.filters.glow.pipeline(d, 1, Rgba).map(|_| ()),
+            |d, _| d.filters.bevel.pipeline(d, 1, Rgba).map(|_| ()),
+            |d, s| {
+                d.pipelines(s, Rgba)?
+                    .color
+                    .pipeline_for(MaskMode::DrawMaskStencil)
+                    .map(|_| ())
+            },
+            |d, s| {
+                d.pipelines(s, Rgba)?.bitmap[TrivialBlend::Normal]
+                    .stencilless_pipeline()
+                    .map(|_| ())
+            },
+            |d, s| {
+                d.pipelines(s, Bgra)?.bitmap[TrivialBlend::Normal]
+                    .pipeline_for(MaskMode::NoMask)
+                    .map(|_| ())
+            },
+            |d, s| {
+                d.pipelines(s, Rgba)?
+                    .gradients
+                    .stencilless_pipeline()
+                    .map(|_| ())
+            },
+            |d, s| {
+                d.pipelines(s, Bgra)?
+                    .bitmap_batch
+                    .pipeline_for(MaskMode::NoMask)
+                    .map(|_| ())
+            },
+            |d, s| d.copy_pipeline(Bgra, s).map(|_| ()),
+            |d, _| d.filters.color_matrix.pipeline(d, 1, Rgba).map(|_| ()),
+        ];
+        for step in STEPS {
+            if !next() {
+                break;
+            }
+            let Some(d) = weak.upgrade() else { break };
+            d.persistent_device
+                .speculative_pipeline(|| step(&d, samples))?;
+        }
+        Ok(())
+    }
+
     pub fn bitmap_grid_enabled(&self) -> bool {
         self.bitmap_grid_enabled
     }
@@ -209,6 +298,8 @@ impl Descriptors {
                 profile,
                 std::env::var_os("RUFFLE_FILTER_CACHE_TRANSFER").as_deref(),
             ),
+            parallel_stage_encoding: profile == AdapterProfile::Rtx5060Laptop
+                && std::env::var_os("RUFFLE_PARALLEL_STAGE_ENCODING").is_none_or(|v| v == "1"),
             draw_filter_output: std::env::var_os("RUFFLE_DRAW_FILTER_OUTPUT").as_deref()
                 == Some("1".as_ref()),
             backend,

@@ -526,6 +526,16 @@ impl GpuRuntime {
         self.progress_owner(device)?.request()
     }
 
+    /// Snapshot without advancing any submission or waiting for completion.
+    pub fn cache_epoch(&self) -> u64 {
+        self.scheduler().tick()
+    }
+
+    /// Returns retired cache charges. Device lifetime accounting is separate.
+    pub fn try_release_idle(&self, before: u64) -> u64 {
+        self.scheduler().trim_one(before)
+    }
+
     pub fn scheduler(&self) -> &crate::resource_scheduler::ResourceScheduler {
         &self.0.scheduler
     }

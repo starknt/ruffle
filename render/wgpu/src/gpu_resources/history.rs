@@ -26,6 +26,17 @@ const MAX_FILES: usize = 64;
 type Job = Box<dyn FnOnce() + Send>;
 
 thread_local! { static SPECULATIVE:std::cell::Cell<bool>=const {std::cell::Cell::new(false)}; }
+pub(super) fn run_speculative<R>(job: impl FnOnce() -> R) -> R {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            SPECULATIVE.set(self.0);
+        }
+    }
+    let _reset = Reset(SPECULATIVE.replace(true));
+    job()
+}
+
 pub(super) fn speculative() -> bool {
     SPECULATIVE.get()
 }
@@ -531,6 +542,7 @@ impl crate::resource_scheduler::Reclaim for Mutex<State> {
     }
 }
 pub(super) struct History {
+    host: Option<ruffle_memory::private_cache::SharedBudget>,
     dir: PathBuf,
     abi: String,
     consume: bool,
@@ -538,9 +550,15 @@ pub(super) struct History {
     transition: Mutex<()>,
     epoch: AtomicU64,
     jobs: mpsc::SyncSender<Job>,
+    saves: Option<mpsc::SyncSender<Job>>,
 }
 impl History {
-    pub fn open(d: &Device, dir: &Path, abi: &str) -> Option<Self> {
+    pub fn open(
+        d: &Device,
+        dir: &Path,
+        abi: &str,
+        host: Option<ruffle_memory::private_cache::SharedBudget>,
+    ) -> Option<Self> {
         let mode = std::env::var("RUFFLE_PIPELINE_HISTORY").ok()?;
         if !matches!(mode.as_str(), "1" | "record") {
             return None;
@@ -551,9 +569,7 @@ impl History {
             .name("wgpu-pipeline-warm".into())
             .spawn(move || {
                 for job in queue {
-                    SPECULATIVE.set(true);
-                    job();
-                    SPECULATIVE.set(false);
+                    run_speculative(job);
                 }
             })
             .ok()?;
@@ -566,8 +582,26 @@ impl History {
             crate::resource_scheduler::ReclaimClass::Cache,
             state.clone(),
         );
+        // SQLite writers in other processes can hold the installation ledger.
+        // Only explicit flushes may wait for these optional recipe snapshots.
+        let saves = if host.is_some() {
+            let (tx, rx) = mpsc::sync_channel::<Job>(2);
+            std::thread::Builder::new()
+                .name("wgpu-history-save".into())
+                .spawn(move || {
+                    for job in rx {
+                        job();
+                    }
+                })
+                .ok()?;
+            Some(tx)
+        } else {
+            None
+        };
         Some(Self {
             dir,
+            saves,
+            host,
             abi: format!(
                 "{SCHEMA} {abi} {} {:?} {:?} {:?}",
                 crate::pipeline_cache::ENGINE_ABI,
@@ -739,8 +773,14 @@ impl History {
         if m.checksum != Self::checksum(&m.entries)? {
             return None;
         }
-        (m.schema == SCHEMA && m.identity == identity && m.entries.len() <= MAX_ENTRIES)
-            .then_some(m)
+        (m.schema == SCHEMA && m.identity == identity && m.entries.len() <= MAX_ENTRIES).then(
+            || {
+                if let Some(host) = &self.host {
+                    host.hit(&self.dir.join(format!("{identity}.recipes")));
+                }
+                m
+            },
+        )
     }
     fn schedule(&self, d: &Device) {
         if speculative() || !self.consume {
@@ -963,6 +1003,28 @@ impl History {
             let _ = self.write(m);
         }
     }
+    pub fn flush(&self) {
+        let Some(queue) = &self.saves else {
+            self.save();
+            return;
+        };
+        let movie = self.state.lock().movie.as_ref().map(Self::snapshot);
+        let (done, wait) = mpsc::sync_channel(1);
+        let dir = self.dir.clone();
+        let host = self.host.clone();
+        if queue
+            .send(Box::new(move || {
+                if let Some(movie) = movie {
+                    let _ = Self::persist(&dir, host.as_ref(), movie);
+                }
+                let _ = done.send(());
+            }))
+            .is_ok()
+        {
+            let _ = wait.recv();
+        }
+    }
+
     pub fn end(&self, session: Option<u64>) {
         let _transition = self.transition.lock();
         if let Some(last) = self.take_movie(session, true) {
@@ -980,7 +1042,28 @@ impl History {
         }
         state.movie.take()
     }
-    fn write(&self, mut m: Manifest) -> io::Result<()> {
+    fn write(&self, m: Manifest) -> io::Result<()> {
+        if m.entries.is_empty() {
+            return Ok(());
+        }
+        if let Some(queue) = &self.saves {
+            let dir = self.dir.clone();
+            let host = self.host.clone();
+            queue
+                .try_send(Box::new(move || {
+                    let _ = Self::persist(&dir, host.as_ref(), m);
+                }))
+                .map_err(|_| io::ErrorKind::WouldBlock)?;
+            return Ok(());
+        }
+        Self::persist(&self.dir, None, m)
+    }
+
+    fn persist(
+        dir: &std::path::Path,
+        host: Option<&ruffle_memory::private_cache::SharedBudget>,
+        mut m: Manifest,
+    ) -> io::Result<()> {
         if m.entries.is_empty() {
             return Ok(());
         }
@@ -989,10 +1072,19 @@ impl History {
         if bytes.len() as u64 > MAX_FILE {
             return Ok(());
         }
-        let mut temp = tempfile::NamedTempFile::new_in(&self.dir)?;
+        if let Some(host) = host {
+            let path = dir.join(format!("{}.recipes", m.identity));
+            return host.publish(&path, bytes.len() as u64, &mut || {
+                let mut temp = ruffle_memory::private_cache::private_tempfile(dir)?;
+                temp.write_all(&bytes)?;
+                temp.persist(&path)?;
+                Ok(())
+            });
+        }
+        let mut temp = tempfile::NamedTempFile::new_in(dir)?;
         temp.write_all(&bytes)?;
-        temp.persist(self.dir.join(format!("{}.recipes", m.identity)))?;
-        let mut files: Vec<_> = fs::read_dir(&self.dir)?
+        temp.persist(dir.join(format!("{}.recipes", m.identity)))?;
+        let mut files: Vec<_> = fs::read_dir(dir)?
             .flatten()
             .filter(|e| {
                 e.file_type().is_ok_and(|t| t.is_file())
