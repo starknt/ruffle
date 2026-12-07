@@ -1133,7 +1133,17 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
         self.submit_inline_frame(clear, commands, cache_entries)
     }
 
-    #[instrument(level = "debug", skip_all)]
+    fn display_classifier(&self) -> Option<ruffle_render::transform::DisplayClassifier> {
+        self.display_enhancer
+            .as_ref()
+            .filter(|e| e.enabled())
+            .and_then(|e| e.classifier())
+    }
+
+    fn display_raster_key(&self, commands: &ruffle_render::commands::CommandList) -> Option<u64> {
+        crate::display_bitmap::raster_key(commands)
+    }
+
     fn display_sampling_revision(&self) -> u64 {
         self.display_enhancer.as_ref().map_or(0, |e| e.revision())
     }
@@ -1215,7 +1225,8 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
     }
 
     fn wants_bitmap_symbol_identity(&self) -> bool {
-        ruffle_render::profile::enabled()
+        self.display_classifier().is_some()
+            || ruffle_render::profile::enabled()
             || (self.bitmap_residency.is_some()
                 && self.descriptors.bitmap_residency_policy
                     == crate::bitmap_residency::ResidencyPolicy::Segmented)

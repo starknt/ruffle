@@ -605,6 +605,7 @@ impl<'gc> Stage<'gc> {
     /// in FP by checking which stuff can be rendered using `BitmapData.draw`.
     pub fn render_viewport(self, context: &mut RenderContext<'_, 'gc>) {
         context.transform_stack.push(&Transform {
+            display_target: None,
             matrix: self.0.viewport_matrix.get(),
             color_transform: Default::default(),
             // TODO: Verify perspective_projection when its rendering is implemented.

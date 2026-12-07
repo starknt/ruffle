@@ -2950,7 +2950,8 @@ impl Player {
                 render_epoch: this.render_epoch,
                 snapshots: Some(&mut this.snapshots),
                 // Stage3D draws below the independent 2D display list.
-                snapshot_allowed: true,
+                // Retained child pages can predate a host sampling change.
+                snapshot_allowed: this.renderer.display_classifier().is_none(),
                 snapshot_barriers: 0,
                 snapshot_recording: false,
                 renderer: this.renderer.deref_mut(),

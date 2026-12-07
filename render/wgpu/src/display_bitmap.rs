@@ -5,6 +5,7 @@ pub use crate::resource_scheduler::{CacheTicket, Reclaim, ReclaimClass, Resource
 use crate::{bitmap_recipe::BitmapRecipe, gpu_resources, gpu_runtime::RenderFailure};
 pub use ruffle_render::backend::BitmapUsage;
 use ruffle_render::bitmap::BitmapHandle;
+pub use ruffle_render::transform::{DisplayClassifier, DisplayObjectInfo, DisplayTarget};
 use std::{
     any::Any,
     sync::{Arc, Weak},
@@ -17,6 +18,9 @@ pub struct Source {
     pub size: [u32; 2],
     pub usage: BitmapUsage,
     pub detail: Option<BitmapDetail>,
+    pub target: Option<DisplayTarget>,
+    pub content: Option<[u8; 32]>,
+    raster: Option<gpu_resources::Texture>,
 }
 
 /// Bounded samples of the original pixels taken while they are CPU-resident.
@@ -43,9 +47,45 @@ impl Source {
             size: [recipe.width, recipe.height],
             usage: recipe.usage,
             detail: recipe.detail,
+            target: None,
+            content: recipe.symbol.get().map(|s| s.0.content.0),
+            raster: None,
         })
     }
+    pub(crate) fn targeted(
+        handle: &BitmapHandle,
+        original: &gpu_resources::Texture,
+        target: DisplayTarget,
+    ) -> Option<Self> {
+        if target.rasterized {
+            if !(handle.0.as_ref() as &dyn Any).is::<crate::bitmap_cache::CacheImage>() {
+                return None;
+            }
+            return Some(Self {
+                recipe: Weak::new(),
+                version: ResourceVersion {
+                    key: ResourceKey::Native(original.lease().id()),
+                    version: 1,
+                },
+                size: [original.width(), original.height()],
+                usage: BitmapUsage::Symbol,
+                target: Some(target),
+                content: None,
+                detail: None,
+                raster: Some(original.clone()),
+            });
+        }
+        let mut source = Self::for_handle(handle)?;
+        source.target = Some(target);
+        Some(source)
+    }
+    pub fn release_raster(&mut self) {
+        self.raster = None;
+    }
     pub fn current(&self) -> bool {
+        if self.target.is_some_and(|t| t.rasterized) {
+            return true;
+        }
         self.recipe
             .upgrade()
             .is_some_and(|r| r.version() == self.version.version)
@@ -54,6 +94,9 @@ impl Source {
         &self,
         device: &gpu_resources::Device,
     ) -> Result<Option<gpu_resources::Texture>, RenderFailure> {
+        if let Some(texture) = &self.raster {
+            return Ok(Some(texture.clone()));
+        }
         let Some(r) = self
             .recipe
             .upgrade()
@@ -107,6 +150,9 @@ pub enum Sampling {
     RepeatingFill,
 }
 pub trait DisplayBitmapEnhancer: std::fmt::Debug + Send + Sync {
+    fn classifier(&self) -> Option<DisplayClassifier> {
+        None
+    }
     fn enabled(&self) -> bool;
     fn revision(&self) -> u64;
     fn sample(
@@ -120,4 +166,51 @@ pub trait DisplayBitmapEnhancer: std::fmt::Debug + Send + Sync {
         &self,
         encoder: &mut gpu_resources::CommandEncoder,
     ) -> Result<(), RenderFailure>;
+}
+
+/// A timeline index alone does not prove a vector pose is unchanged. Hash
+/// the actual immutable geometry owners, transforms and mask order. Decline
+/// nested caches, filters, mutable fills and other dynamic content.
+pub(crate) fn raster_key(commands: &ruffle_render::commands::CommandList) -> Option<u64> {
+    use ruffle_render::commands::Command;
+    use std::hash::{Hash, Hasher};
+    let mut state = std::hash::DefaultHasher::new();
+    for command in commands.iter() {
+        std::mem::discriminant(command).hash(&mut state);
+        match command {
+            Command::RenderShape { shape, transform } => {
+                let shape = (shape.0.as_ref() as &dyn Any)
+                    .downcast_ref::<crate::shape_recipe::ShapeRecipe>()?;
+                if !shape.bitmaps.0.is_empty()
+                    || transform.tz != 0.
+                    || transform.perspective_projection.is_some()
+                {
+                    return None;
+                }
+                (shape.device_generation, shape.owner).hash(&mut state);
+                let m = transform.matrix;
+                (
+                    [m.a, m.b, m.c, m.d].map(f32::to_bits),
+                    m.tx.get(),
+                    m.ty.get(),
+                )
+                    .hash(&mut state);
+                let c = transform.color_transform;
+                (
+                    c.mult_rgba_normalized().map(f32::to_bits),
+                    c.r_add,
+                    c.g_add,
+                    c.b_add,
+                    c.a_add,
+                )
+                    .hash(&mut state);
+            }
+            Command::PushMask
+            | Command::ActivateMask
+            | Command::DeactivateMask
+            | Command::PopMask => (),
+            _ => return None,
+        }
+    }
+    Some(state.finish())
 }

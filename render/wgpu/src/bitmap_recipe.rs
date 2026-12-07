@@ -32,7 +32,7 @@ pub struct BitmapRecipe {
     pub(crate) detail: Option<crate::display_bitmap::BitmapDetail>,
     state: Mutex<State>,
     resident: OnceLock<Texture>,
-    symbol: OnceLock<Box<(BitmapSymbol, Option<usize>)>>,
+    pub(crate) symbol: OnceLock<Box<(BitmapSymbol, Option<usize>)>>,
     _lifetime: crate::render_snapshot::ResourceLifetime,
 }
 impl BitmapHandleImpl for BitmapRecipe {

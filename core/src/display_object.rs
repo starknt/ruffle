@@ -1122,6 +1122,7 @@ impl<'gc> DisplayObjectBase<'gc> {
             color_transform: self.color_transform.get(),
             perspective_projection: self.perspective_projection(),
             tz: self.tz.get(),
+            display_target: None,
         }
     }
 
@@ -2067,6 +2068,117 @@ fn render_snapshot<'gc>(
     context.snapshot_allowed = allowed;
 }
 
+fn classify_display<'gc>(
+    this: DisplayObject<'gc>,
+    context: &RenderContext<'_, 'gc>,
+) -> Option<std::sync::Arc<ruffle_render::transform::DisplayTarget>> {
+    if !context.use_bitmap_cache || context.commands.drawing_mask() {
+        return None;
+    }
+    let classify = context.renderer.display_classifier()?;
+    let bitmap = this.as_bitmap();
+    let clip = this.as_movie_clip();
+    if bitmap.is_none() && clip.is_none() {
+        return None;
+    }
+    let class = bitmap
+        .and_then(|b| b.bitmap_data().object2())
+        .map(|o| o.instance_class())
+        .or_else(|| this.object2().map(|o| o.instance_class()))?;
+    let name = class.name();
+    let ns = name.namespace().as_uri_opt()?;
+    let local = name.local_name();
+    let movie = class
+        .translation_unit()
+        .map(|unit| unit.movie())
+        .unwrap_or_else(|| this.movie());
+    let parents = || {
+        let mut names = Vec::new();
+        let mut parent = this.parent();
+        for _ in 0..32 {
+            let Some(p) = parent else {
+                break;
+            };
+            if let Some(object) = p.object2() {
+                names.push(
+                    object
+                        .instance_of_class_name(context.gc())
+                        .to_utf8_lossy()
+                        .into_owned(),
+                );
+            }
+            if let Some(name) = p.name() {
+                names.push(name.to_utf8_lossy().into_owned());
+            }
+            parent = p.parent();
+        }
+        names
+    };
+    let mut target = classify(&ruffle_render::transform::DisplayObjectInfo {
+        package: &ns.to_utf8_lossy(),
+        class: &local.to_utf8_lossy(),
+        movie_url: if movie.is_from_bytes() {
+            ""
+        } else {
+            movie.url()
+        },
+        movie_data: movie.data(),
+        movie_id: movie.movie_id(),
+        is_bitmap: bitmap.is_some(),
+        current: clip.map_or(1, |c| c.current_frame()),
+        total: clip.map_or(1, |c| c.header_frames()),
+        parents: &parents,
+    })?;
+    let player = if bitmap.is_some() {
+        // Some loaders replace the single Bitmap each tick. Its parent is
+        // the playback instance. Sibling Bitmaps can run independently.
+        this.parent()
+            .filter(|p| p.as_container().is_some_and(|c| c.num_children() == 1))
+            .unwrap_or(this)
+    } else {
+        this
+    };
+    target.instance = player.base().snapshots.id();
+    if target.rasterized {
+        if !this.filters().is_empty() || this.opaque_background().is_some() {
+            return None;
+        }
+        // A single-frame export wrapper commonly holds a multi-frame clip.
+        // Use its timeline so repeated image dimensions cannot freeze motion.
+        let mut node = this;
+        for _ in 0..8 {
+            if target.count > 1 {
+                break;
+            }
+            let children = node.as_container()?;
+            // Multiple independent timelines have no unambiguous loop
+            // boundary. Keep the original subtree in this case.
+            if children.num_children() != 1 {
+                return None;
+            }
+            let clip = children.child_by_index(0)?.as_movie_clip()?;
+            target.count = u32::from(clip.header_frames().max(1));
+            target.frame = u32::from(clip.current_frame().saturating_sub(1));
+            node = clip.into();
+        }
+        if target.count <= 1 {
+            return None;
+        }
+        // Rotation, reflection and skew are already baked into the raster.
+        // Translation and the outer tint are applied by the original draw.
+        let matrix = context.transform_stack.transform().matrix * this.base().matrix();
+        let mut hash = std::hash::DefaultHasher::new();
+        (
+            target.group,
+            [matrix.a, matrix.b, matrix.c, matrix.d].map(f32::to_bits),
+            context.stage.quality() as u8,
+        )
+            .hash(&mut hash);
+        target.group = std::hash::Hasher::finish(&hash);
+    }
+    Some(std::sync::Arc::new(target))
+}
+
 fn render_base_inner<'gc>(
     this: DisplayObject<'gc>,
     context: &mut RenderContext<'_, 'gc>,
@@ -2079,8 +2191,17 @@ fn render_base_inner<'gc>(
         return;
     }
 
+    let mut target = if options.apply_transform {
+        classify_display(this, context)
+    } else {
+        None
+    };
+    let rasterize = target.as_ref().is_some_and(|t| t.rasterized);
     if options.apply_transform {
-        let transform = this.base().transform(options.apply_matrix);
+        let mut transform = this.base().transform(options.apply_matrix);
+        if !rasterize {
+            transform.display_target = target.clone();
+        }
         context.transform_stack.push(&transform);
     }
 
@@ -2092,7 +2213,7 @@ fn render_base_inner<'gc>(
     };
 
     let use_cache = if context.use_bitmap_cache {
-        this.is_bitmap_cached()
+        rasterize || this.is_bitmap_cached()
     } else {
         !this.filters().is_empty()
     };
@@ -2121,7 +2242,7 @@ fn render_base_inner<'gc>(
         } = &mut *storage;
         // Draw-local filters must not read or replace a raster retained by the stage.
         let mut local_cache;
-        let cache = if context.use_bitmap_cache {
+        let cache = if context.use_bitmap_cache && !rasterize {
             base.contains_flag(DisplayObjectFlags::BITMAP_CACHE_ENABLED)
                 .then(|| cache.get_or_insert_default().as_mut())
         } else {
@@ -2243,6 +2364,7 @@ fn render_base_inner<'gc>(
                 },
                 perspective_projection: cache_info.base_transform.perspective_projection,
                 tz: Default::default(),
+                display_target: target.clone().filter(|_| !rasterize),
             });
             let mut offscreen_context = RenderContext {
                 render_epoch: context.render_epoch,
@@ -2262,6 +2384,18 @@ fn render_base_inner<'gc>(
                 stage: context.stage,
             };
             this.render_self(&mut offscreen_context);
+            if rasterize {
+                if let Some(key) = offscreen_context
+                    .renderer
+                    .display_raster_key(&offscreen_context.commands)
+                {
+                    if let Some(t) = target.as_mut() {
+                        std::sync::Arc::make_mut(t).raster_hash = key;
+                    }
+                } else {
+                    target = None;
+                }
+            }
             offscreen_context.cache_draws.push(BitmapCacheEntry {
                 handle: cache_info.bitmap.handle.clone(),
                 commands: offscreen_context.commands,
@@ -2295,6 +2429,7 @@ fn render_base_inner<'gc>(
                         color_transform: cache_info.base_transform.color_transform,
                         perspective_projection: cache_info.base_transform.perspective_projection,
                         tz: cache_info.base_transform.tz,
+                        display_target: target.filter(|_| rasterize),
                     },
                     true,
                     PixelSnapping::Always, // cacheAsBitmap forces pixel snapping
@@ -2379,6 +2514,7 @@ pub fn apply_standard_mask_and_scroll<'gc, F>(
     if let Some(rect) = this.scroll_rect() {
         // Translate everything that we render (including DisplayObject.mask)
         context.transform_stack.push(&Transform {
+            display_target: None,
             matrix: Matrix::translate(-rect.x_min, -rect.y_min),
             color_transform: Default::default(),
             perspective_projection: None,

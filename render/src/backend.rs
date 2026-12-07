@@ -83,6 +83,15 @@ pub trait RenderBackend: Any {
     ) -> Result<Bitmap<'static>, Error> {
         source.decode()
     }
+    fn display_classifier(&self) -> Option<crate::transform::DisplayClassifier> {
+        None
+    }
+
+    /// Only reproducible vector draws can be reused across animation loops.
+    fn display_raster_key(&self, _commands: &CommandList) -> Option<u64> {
+        None
+    }
+
     fn display_sampling_revision(&self) -> u64 {
         0
     }

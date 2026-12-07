@@ -577,6 +577,7 @@ fn draw<'gc>(
         bitmap_data,
         source,
         Transform {
+            display_target: None,
             matrix,
             color_transform,
             perspective_projection: None,

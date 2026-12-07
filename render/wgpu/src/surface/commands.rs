@@ -423,9 +423,14 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
         }
         let result = (|| -> Result<(), crate::gpu_runtime::RenderFailure> {
             let original = as_texture(&bitmap, &self.descriptors.device)?;
-            let derived = if smoothing
+            let derived = if let Some(target) = transform.display_target.as_deref()
+                && !matches!(
+                    self.mask_state.mode,
+                    MaskMode::DrawMaskStencil | MaskMode::ClearMaskStencil
+                )
                 && let Some(enhancer) = &self.surface.display
-                && let Some(source) = crate::display_bitmap::Source::for_handle(&bitmap)
+                && let Some(source) =
+                    crate::display_bitmap::Source::targeted(&bitmap, &original.texture, *target)
             {
                 let m = &transform.matrix;
                 enhancer.sample(
@@ -437,6 +442,7 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
             } else {
                 None
             };
+            let smoothing = smoothing || derived.is_some();
             let texture = derived.as_ref().map_or(original, |d| d.texture.as_ref());
             let uv = derived.as_ref().map_or([0., 0., 1., 1.], |d| d.uv);
 
@@ -608,7 +614,8 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
                 }
                 DrawType::Bitmap { binds, display } => {
                     let mut binds = binds.bind_group.clone();
-                    if let (Some(enhancer), Some(fill)) = (&self.surface.display, display)
+                    if transform.display_target.is_some()
+                        && let (Some(enhancer), Some(fill)) = (&self.surface.display, display)
                         && let Some(source) = fill.source.refresh()
                     {
                         let sampling = if fill.repeating {
@@ -678,6 +685,7 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
     fn draw_rect(&mut self, color: Color, matrix: Matrix) {
         self.add_to_current(
             &Transform {
+                display_target: None,
                 matrix,
                 tz: 0.0,
                 color_transform: ColorTransform::multiply_from(color),
@@ -699,6 +707,7 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
             matrix.ty += Twips::HALF_PX;
             self.add_to_current(
                 &Transform {
+                    display_target: None,
                     matrix,
                     tz: 0.0,
                     color_transform: ColorTransform::multiply_from(color),
@@ -721,6 +730,7 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
             matrix.ty += Twips::HALF_PX;
             self.add_to_current(
                 &Transform {
+                    display_target: None,
                     matrix,
                     tz: 0.0,
                     color_transform: ColorTransform::multiply_from(color),
@@ -927,6 +937,7 @@ impl WgpuCommandHandler<'_, '_> {
             match blend_type {
                 BlendType::Trivial(blend_mode) => {
                     let transform = Transform {
+                        display_target: None,
                         matrix: Matrix {
                             tx: Twips::from_pixels(region.x as f64),
                             ty: Twips::from_pixels(region.y as f64),
@@ -1220,6 +1231,7 @@ impl WgpuCommandHandler<'_, '_> {
 
             self.add_to_current(
                 &Transform {
+                    display_target: None,
                     matrix,
                     tz: 0.0,
                     color_transform: Default::default(),

@@ -1286,6 +1286,7 @@ impl<'gc> EditText<'gc> {
                         if matches!(visible_selection, Some(visible_selection) if visible_selection.contains(start + pos)) {
                             // Set text color to white
                             context.transform_stack.push(&Transform {
+    display_target: None,
                                 matrix: transform.matrix,
                                 color_transform: ColorTransform::IDENTITY,
                                 perspective_projection: transform.perspective_projection,
