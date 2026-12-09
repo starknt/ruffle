@@ -298,6 +298,7 @@ impl<'gc> Method<'gc> {
             MethodKind::Native {
                 native_method,
                 fast_call,
+                leaf: super::globals::NATIVE_LEAVES.contains(&method_index),
             }
         } else {
             MethodKind::Bytecode {
@@ -382,6 +383,10 @@ impl<'gc> Method<'gc> {
     /// Get the list of method params for this method.
     pub fn signature(&self) -> &[ParamConfig<'gc>] {
         &self.0.signature
+    }
+
+    pub(super) fn resolved_params_if_ready(&self) -> Option<&[ResolvedParamConfig<'gc>]> {
+        Some(&self.0.resolved_info.get()?.param_config)
     }
 
     pub fn resolved_param_config(&self) -> &[ResolvedParamConfig<'gc>] {
@@ -569,6 +574,7 @@ pub enum MethodKind<'gc> {
         #[collect(require_static)]
         native_method: NativeMethodImpl,
         fast_call: bool,
+        leaf: bool,
     },
 }
 

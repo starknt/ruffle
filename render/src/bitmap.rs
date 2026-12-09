@@ -91,6 +91,18 @@ pub struct BitmapSize {
     pub height: u32,
 }
 
+/// An immutable frame that may be decoded on a worker without borrowing
+/// the player, library or SWF. Its owner is only held during a decode.
+pub trait FrameDecoder: Send + Sync {
+    fn decode_frame(&self) -> Result<Bitmap<'static>, crate::error::Error>;
+}
+
+#[derive(Clone)]
+pub struct FrameSource {
+    pub id: ruffle_memory::SymbolId,
+    pub decoder: std::sync::Weak<dyn FrameDecoder>,
+}
+
 /// Immutable compressed input as found in an SWF symbol.
 #[derive(Clone, Copy)]
 pub enum EncodedBitmap<'a> {

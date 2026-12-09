@@ -468,6 +468,8 @@ fn write_native_table(data: &[u8], out_dir: &Path) -> Result<Vec<u8>, Box<dyn st
     let mut rust_call_handlers = vec![none_tokens.clone(); abc.classes.len()];
     let mut rust_custom_constructors = vec![none_tokens; abc.classes.len()];
     let mut rust_fast_calls = vec![];
+    let mut native_leaves = vec![];
+    let mut own_property = None;
 
     let mut rust_accessible_slots: BTreeMap<String, Vec<_>> = BTreeMap::new();
     let mut rust_accessible_methods: BTreeMap<String, Vec<_>> = BTreeMap::new();
@@ -540,6 +542,13 @@ fn write_native_table(data: &[u8], out_dir: &Path) -> Result<Vec<u8>, Box<dyn st
                 // We only want to process native methods
                 if !abc_method.flags.contains(MethodFlags::NATIVE) {
                     return;
+                }
+
+                if trait_has_metadata(&abc, trait_, "OwnProperty") {
+                    assert!(own_property.replace(method_id).is_none());
+                    native_leaves.push(quote! { #method_id });
+                } else if trait_has_metadata(&abc, trait_, "NativeLeaf") {
+                    native_leaves.push(quote! { #method_id });
                 }
 
                 if trait_has_metadata(&abc, trait_, METADATA_FAST_CALL) {
@@ -765,6 +774,11 @@ fn write_native_table(data: &[u8], out_dir: &Path) -> Result<Vec<u8>, Box<dyn st
         pub const NATIVE_CUSTOM_CONSTRUCTOR_TABLE: &[Option<crate::avm2::class::CustomConstructorFn>] = &[
             #(#rust_custom_constructors,)*
         ];
+
+        // Trusted playerglobal definitions only. Unlike FastCall these still
+        // dispatch through the receiver and check the actual arguments.
+        pub const OWN_PROPERTY: usize = #own_property;
+        pub const NATIVE_LEAVES: &[usize] = &[#(#native_leaves,)*];
 
         // This is an array containing the method ids of every method marked
         // "[Ruffle(FastCall)]". Unlike the rest, it is not indexed by method id-

@@ -56,6 +56,7 @@ package {
 
         // Normal instance methods
         AS3 native function isPrototypeOf(obj:* = void 0):Boolean;
+        [Ruffle(OwnProperty)]
         AS3 native function hasOwnProperty(prop:* = void 0):Boolean;
         AS3 native function propertyIsEnumerable(prop:* = void 0):Boolean;
 

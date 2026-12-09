@@ -750,6 +750,19 @@ impl PreparedSnapshot {
         bytes as u64
     }
 
+    /// Native meshes can sample mutable textures that are not described by
+    /// their vertex buffer's resource ID. Do not retain such outputs.
+    pub(super) fn versioned_filter_inputs(&self) -> bool {
+        self.bindings
+            .resources
+            .iter()
+            .all(|(_, handle)| match handle {
+                Handle::Shape(shape) => (&*shape.0 as &dyn Any).is::<ShapeRecipe>(),
+                Handle::Bitmap(bitmap) => (&*bitmap.0 as &dyn Any).is::<BitmapRecipe>(),
+                Handle::Shader(_) => false,
+            })
+    }
+
     /// A filtered tile can be replayed only if this version describes every
     /// pixel input. Textured meshes may refer to mutable BitmapData.
     pub(super) fn single_tile_draw(&self) -> Option<&SnapshotCommand> {

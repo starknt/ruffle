@@ -73,6 +73,11 @@ names!(Count, COUNT_NAMES,
     WorklistButtonWake => "worklistButtonWake",
     WorklistFallback => "worklistFallback",
     FastAccessorHit => "fastAccessorHit",
+    NativeLeafHit => "nativeLeafHit",
+    ForwardGetterHit => "forwardGetterHit",
+    GuardedLookupHit => "guardedLookupHit",
+    NumericAccessorHit => "numericAccessorHit",
+    NumericPredicateHit => "numericPredicateHit",
     FastAccessorCandidate => "fastAccessorCandidate",
 );
 

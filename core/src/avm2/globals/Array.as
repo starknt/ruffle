@@ -194,6 +194,7 @@ package {
         }
         private native function _lastIndexOf(searchVal:*, from:int):int;
 
+        [Ruffle(NativeLeaf)]
         public native function get length():uint;
 
         public native function set length(length:uint):*;

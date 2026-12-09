@@ -9,3 +9,16 @@ coerce converted converted 2
 bound 19 19
 argument 1063
 after error 19
+forward 19 19
+updated forward 26
+override forward 123
+null forward 1009
+lookup 12 12
+updated lookup 44
+absent null
+replacement 58
+dynamic getter 1 2
+numeric 13 13 2
+changed 0
+convert 1 2 2
+override filter 1 2

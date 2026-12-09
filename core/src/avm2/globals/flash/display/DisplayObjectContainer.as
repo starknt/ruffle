@@ -13,6 +13,7 @@ package flash.display {
 
     [Ruffle(Abstract)]
     public class DisplayObjectContainer extends InteractiveObject {
+        [Ruffle(NativeLeaf)]
         public native function get numChildren():int;
         public native function get mouseChildren():Boolean;
         public native function set mouseChildren(value:Boolean):void;
@@ -21,6 +22,7 @@ package flash.display {
 
         public native function addChild(child:DisplayObject):DisplayObject;
         public native function addChildAt(child:DisplayObject, index:int):DisplayObject;
+        [Ruffle(NativeLeaf)]
         public native function contains(child:DisplayObject):Boolean;
         public native function getChildAt(index:int):DisplayObject;
         public native function getChildByName(name:String):DisplayObject;

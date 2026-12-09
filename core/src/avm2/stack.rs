@@ -51,6 +51,12 @@ impl<'gc> Stack<'gc> {
         )
     }
 
+    /// A proven leaf which stores no registers may elide frame creation
+    /// only when the entire nested call fits in the already allocated stack.
+    pub(super) fn fits_initial(self, slots: usize) -> bool {
+        slots <= INITIAL_STACK_SIZE.saturating_sub(self.0.stack_pointer.get())
+    }
+
     /// Returns a slice of stack data for the specified method
     pub fn get_frame_for_method(&self, method: Method<'gc>) -> StackFrame<'_, 'gc> {
         // Calculate the frame size

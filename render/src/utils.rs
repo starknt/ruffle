@@ -224,26 +224,27 @@ fn decode_jpeg(jpeg_data: &[u8], alpha_data: Option<&[u8]>) -> Result<Bitmap<'st
 
     // Decompress the alpha data (DEFLATE compression).
     if let Some(alpha_data) = alpha_data {
-        let alpha_data = decompress_zlib(alpha_data)?;
+        // One extra byte distinguishes an invalid overlong plane without
+        // repeatedly growing or shrinking a full-frame temporary.
+        let pixels = decoded_data.len() / 3;
+        let mut alpha = Vec::with_capacity(pixels + 1);
+        flate2::bufread::ZlibDecoder::new(alpha_data)
+            .read_to_end(&mut alpha)
+            .map_err(Error::InvalidZlibCompression)?;
 
-        if alpha_data.len() == decoded_data.len() / 3 {
-            let rgba: Vec<_> = decoded_data
-                .as_chunks::<3>()
+        if alpha.len() == pixels {
+            let mut rgba = vec![0; pixels * 4];
+            // Incorrect JPEG3s may have colors greater than their alpha
+            // (#6893). Flash clamps them. DefineBitsLossless does not.
+            for ((out, rgb), &a) in rgba
+                .as_chunks_mut::<4>()
                 .0
-                .iter()
-                .zip(alpha_data)
-                .flat_map(|(rgb, a)| {
-                    // The JPEG data should be premultiplied alpha, but it isn't in some incorrect
-                    // SWFs (see #6893).
-                    // This means 0% alpha pixels may have color and incorrectly show as visible.
-                    // Flash Player clamps color to the alpha value to fix this case.
-                    // Only applies to DefineBitsJPEG3; DefineBitsLossless does not seem to clamp.
-                    let r = rgb[0].min(a);
-                    let g = rgb[1].min(a);
-                    let b = rgb[2].min(a);
-                    [r, g, b, a]
-                })
-                .collect();
+                .iter_mut()
+                .zip(decoded_data.as_chunks::<3>().0)
+                .zip(&alpha)
+            {
+                *out = [rgb[0].min(a), rgb[1].min(a), rgb[2].min(a), a];
+            }
             return Ok(Bitmap::new(
                 metadata.width.into(),
                 metadata.height.into(),
@@ -561,4 +562,39 @@ fn decompress_zlib(data: &[u8]) -> Result<Vec<u8>, Error> {
         .map_err(Error::InvalidZlibCompression)?;
     out_data.shrink_to_fit();
     Ok(out_data)
+}
+
+#[cfg(test)]
+mod jpeg_alpha_tests {
+    use super::decode_define_bits_jpeg;
+    use crate::bitmap::BitmapFormat;
+    use flate2::write::ZlibEncoder;
+    use std::io::Write;
+
+    #[test]
+    fn jpeg3_alpha_clamps_all_channels_and_preserves_rgb_fallback() {
+        let jpeg =
+            include_bytes!("../../tests/tests/swfs/avm2/loader_bitmap_transparency/test.jpg");
+        let plain = decode_define_bits_jpeg(jpeg, None).unwrap();
+        for n in [399, 400, 401] {
+            let alpha: Vec<_> = (0..n).map(|i| (i * 31) as u8).collect();
+            let mut z = ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+            z.write_all(&alpha).unwrap();
+            let data = z.finish().unwrap();
+            let actual = decode_define_bits_jpeg(jpeg, Some(&data)).unwrap();
+            if n == 400 {
+                let expected: Vec<_> = plain
+                    .data()
+                    .chunks_exact(3)
+                    .zip(alpha)
+                    .flat_map(|(p, a)| [p[0].min(a), p[1].min(a), p[2].min(a), a])
+                    .collect();
+                assert_eq!(actual.format(), BitmapFormat::Rgba);
+                assert_eq!(actual.data(), expected);
+            } else {
+                assert_eq!(actual.format(), BitmapFormat::Rgb);
+                assert_eq!(actual.data(), plain.data());
+            }
+        }
+    }
 }

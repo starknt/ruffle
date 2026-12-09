@@ -27,6 +27,12 @@ pub struct EncodedSymbol {
     content: ruffle_memory::ContentId,
     _charge: ruffle_memory::MemoryLease,
 }
+impl ruffle_render::bitmap::FrameDecoder for EncodedSymbol {
+    fn decode_frame(&self) -> Result<Bitmap<'static>, ruffle_render::error::Error> {
+        self.data.decode()
+    }
+}
+
 impl Deref for EncodedSymbol {
     type Target = CompressedBitmap;
     fn deref(&self) -> &Self::Target {
@@ -71,9 +77,22 @@ impl SymbolImage {
         if let Some(h) = self.view.borrow().as_ref().and_then(Weak::upgrade) {
             return Ok(BitmapHandle(h));
         }
-        let decoded = self
-            .data
-            .with_encoded(|source| renderer.decode_bitmap_symbol(source, self.data.size()))?;
+        let size = self.data.size();
+        let decoded = self.data.with_encoded(|source| {
+            let frame = self
+                .symbol
+                .filter(|_| {
+                    matches!(
+                        source,
+                        ruffle_render::bitmap::EncodedBitmap::Jpeg { alpha: Some(_), .. }
+                    )
+                })
+                .map(|id| ruffle_render::bitmap::FrameSource {
+                    id,
+                    decoder: std::sync::Arc::<EncodedSymbol>::downgrade(&self.data),
+                });
+            renderer.decode_bitmap_symbol(source, size, frame)
+        })?;
         let h = ruffle_memory::SymbolId::enter(self.symbol, || {
             renderer
                 .register_bitmap_with_usage(decoded, ruffle_render::backend::BitmapUsage::Symbol)

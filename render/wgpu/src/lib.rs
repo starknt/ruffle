@@ -34,6 +34,7 @@ mod bitmap_batch;
 mod bitmap_cache;
 mod bitmap_recipe;
 mod bitmap_residency;
+mod bitmap_stream;
 mod bitmaps;
 mod context3d;
 mod filtered_tiles;

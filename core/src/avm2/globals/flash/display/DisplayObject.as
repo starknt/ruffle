@@ -23,6 +23,7 @@ package flash.display {
             this._accessibilityProperties = value;
         }
 
+        [Ruffle(NativeLeaf)]
         public native function get alpha():Number;
         public native function set alpha(value:Number):void;
 
@@ -81,12 +82,14 @@ package flash.display {
         public native function get name():String;
         public native function set name(value:String):void;
 
+        [Ruffle(NativeLeaf)]
         public native function get parent():DisplayObjectContainer;
 
         public native function get root():DisplayObject;
 
         public native function get stage():Stage;
 
+        [Ruffle(NativeLeaf)]
         public native function get visible():Boolean;
         public native function set visible(value:Boolean):void;
 

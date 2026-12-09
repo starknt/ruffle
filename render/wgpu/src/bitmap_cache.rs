@@ -25,6 +25,8 @@ use std::{
     },
 };
 
+pub(crate) mod groups;
+
 #[derive(Debug)]
 pub struct CacheImage {
     _lifetime: crate::render_snapshot::ResourceLifetime,

@@ -77,9 +77,10 @@ pub trait RenderBackend: Any {
 
     fn set_movie_pipeline_history(&mut self, _data: &[u8], _header: &swf::HeaderExt) {}
     fn decode_bitmap_symbol(
-        &self,
+        &mut self,
         source: crate::bitmap::EncodedBitmap<'_>,
         _size: crate::bitmap::BitmapSize,
+        _frame: Option<crate::bitmap::FrameSource>,
     ) -> Result<Bitmap<'static>, Error> {
         source.decode()
     }

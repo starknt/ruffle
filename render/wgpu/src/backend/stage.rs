@@ -546,6 +546,50 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
                 }
                 ruffle_render::profile::work(|w| w.filtered_tile_misses += 1);
             }
+            let samples = self.surface.sample_count();
+            let group_key = if count >= 64
+                && display.is_none()
+                && tile.is_none()
+                && self.filter_groups.is_some()
+                && prepared.versioned_filter_inputs()
+            {
+                history
+                    .as_ref()
+                    .and_then(|h| h.group_key(width, height, samples))
+            } else {
+                None
+            };
+            if let (Some(key), Some(groups), Some(cache), Some(target), Some(next)) = (
+                group_key,
+                &self.filter_groups,
+                cache,
+                texture,
+                history.as_ref(),
+            ) && let Some(source) = groups.lookup(
+                key,
+                next,
+                cache,
+                samples,
+                &self.active_frame.command_encoder.raw,
+            ) {
+                self.active_frame
+                    .command_encoder
+                    .record()
+                    .copy_texture_to_texture(
+                        source.as_image_copy(),
+                        target.texture.as_image_copy(),
+                        wgpu::Extent3d {
+                            width,
+                            height,
+                            depth_or_array_layers: 1,
+                        },
+                    );
+                self.finish_bitmap_write(&entry.handle)?;
+                cache.finish_redraw(history);
+                ruffle_render::profile::work(|w| w.cache_filter_replays += 1);
+                self.active_frame.maybe_flush(&self.descriptors)?;
+                continue;
+            }
             let (input, output) = crate::bitmap_cache::filter_regions(dirty, valid, &entry.filters);
             let partial = input != valid;
             let surface = Surface::new(
@@ -763,6 +807,14 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
             }
             if let Some(cache) = cache {
                 cache.finish_redraw(history);
+                if !partial && let (Some(key), Some(groups)) = (group_key, &self.filter_groups) {
+                    groups.store(
+                        key,
+                        cache,
+                        samples,
+                        self.active_frame.command_encoder.raw.pending_bitmap_write(),
+                    );
+                }
             }
             self.active_frame.maybe_flush(&self.descriptors)?;
         }

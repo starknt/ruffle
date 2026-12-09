@@ -549,6 +549,8 @@ pub fn init_early_classes<'gc>(
 /// See that tool, and 'core/src/avm2/globals/README.md', for more details
 const PLAYERGLOBAL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/playerglobal_avm2.swf"));
 
+pub(super) use native::{NATIVE_LEAVES, OWN_PROPERTY};
+
 mod native {
     // Some native methods have names starting with '_'.
     #![allow(clippy::used_underscore_items)]

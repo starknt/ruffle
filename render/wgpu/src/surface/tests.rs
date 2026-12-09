@@ -7838,3 +7838,98 @@ fn common_pipeline_preparation_reuses_the_draw_caches_without_submitting() {
     assert_eq!(steps, 2);
     assert!(weak.upgrade().is_none());
 }
+
+#[test]
+#[ignore = "requires a Vulkan adapter"]
+fn filtered_groups_survive_new_cache_handles_but_not_stale_pixels() {
+    use ruffle_render::{
+        backend::BitmapCacheEntry,
+        bitmap::{PixelRegion, PixelSnapping},
+        filters::Filter,
+        transform::Transform,
+    };
+    let descriptors = gpu();
+    let target = TextureTarget::new(&descriptors.device, (64, 32)).unwrap();
+    let mut renderer = WgpuRenderBackend::with_options(descriptors, target, false).unwrap();
+    let metrics = ruffle_render::profile::RenderMetrics::default();
+    let _scope = ruffle_render::profile::enter(Some(&metrics));
+    let mut pictures = Vec::new();
+    let mut first = None;
+    let mut hits = Vec::new();
+    for frame in 0..5 {
+        let mut entries = Vec::new();
+        let mut display = CommandList::new();
+        for i in 0..64 {
+            let handle = if frame == 2 && i == 0 {
+                first.take().unwrap()
+            } else {
+                renderer
+                    .create_bitmap_cache(64.try_into().unwrap(), 32.try_into().unwrap())
+                    .unwrap()
+            };
+            if frame == 0 && i == 0 {
+                first = Some(handle.clone());
+            }
+            let mut commands = CommandList::new();
+            rect(
+                &mut commands,
+                4.0,
+                6.0,
+                20.0,
+                12.0,
+                Color {
+                    r: 200,
+                    g: i * 3,
+                    b: 30,
+                    a: 255,
+                },
+            );
+            rect(
+                &mut commands,
+                14.5,
+                5.0,
+                12.0,
+                19.0,
+                if frame == 2 && i == 0 {
+                    Color::BLACK
+                } else {
+                    Color::WHITE
+                },
+            );
+            let radius = if frame == 4 && i == 0 { 6.0 } else { 3.0 };
+            let filters = vec![Filter::BlurFilter(swf::BlurFilter {
+                blur_x: swf::Fixed16::from_f32(radius),
+                blur_y: swf::Fixed16::from_f32(radius),
+                flags: swf::BlurFilterFlags::from_passes(1),
+            })];
+            entries.push(BitmapCacheEntry {
+                handle: handle.clone(),
+                commands,
+                filters,
+                clear: Color::TRANSPARENT,
+            });
+            if i == 0 {
+                display.render_bitmap(
+                    handle,
+                    Transform::default(),
+                    true,
+                    PixelSnapping::Never,
+                    PixelRegion::for_whole_size(64, 32),
+                );
+            }
+        }
+        let before = metrics.snapshot().work.cache_filter_replays;
+        assert!(renderer.prepare_frame().unwrap());
+        let packet = renderer
+            .capture_stage_packet(Color::BLACK, display, entries)
+            .unwrap();
+        renderer.submit_stage_packet(packet).unwrap();
+        pictures.push(renderer.capture_frame().unwrap().unwrap().into_raw());
+        hits.push(metrics.snapshot().work.cache_filter_replays - before);
+    }
+    assert_eq!(pictures[0], pictures[1]);
+    assert_ne!(pictures[0], pictures[2]);
+    assert_eq!(pictures[0], pictures[3]);
+    assert_ne!(pictures[0], pictures[4]);
+    assert_eq!(hits, [0, 64, 63, 63, 63]);
+}

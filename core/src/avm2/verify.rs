@@ -24,8 +24,8 @@ use swf::error::AbcParseError;
 #[derive(Collect)]
 #[collect(no_drop)]
 pub struct VerifiedMethodInfo<'gc> {
-    /// A proven, side-effect-free getter; this stores no object/GC reference.
-    pub fast_accessor: Option<usize>,
+    /// A verified instruction pattern. Receiver and target guards run on each call.
+    pub(super) fast_accessor: Option<super::fast_accessor::Plan>,
     pub parsed_code: VerifiedCode<'gc>,
 
     pub exceptions: Vec<Exception<'gc>>,

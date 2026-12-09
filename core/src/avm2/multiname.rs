@@ -356,6 +356,18 @@ impl<'gc> Multiname<'gc> {
         })
     }
 
+    /// Like fill_with_runtime_params for an already converted string and
+    /// a static namespace set. No conversion hooks or stack operations.
+    pub(super) fn with_runtime_name(&self, name: AvmString<'gc>) -> Self {
+        debug_assert!(self.has_lazy_name() && !self.has_lazy_ns());
+        Self {
+            ns: self.ns,
+            name: Some(name),
+            param: self.param,
+            flags: self.flags & !MultinameFlags::HAS_LAZY_NAME,
+        }
+    }
+
     /// Indicates the any type (any name in any namespace).
     pub fn any() -> Self {
         Self {

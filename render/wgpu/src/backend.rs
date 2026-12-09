@@ -90,6 +90,7 @@ pub struct WgpuRenderBackend<T: RenderTarget> {
     stage_frame: Option<T::Frame>,
     pipeline_session: u64,
     pipeline_frame_number: u64,
+    bitmap_stream: crate::bitmap_stream::Stream,
     packet_key: PacketKey,
     pending_stage: Option<PendingStage>,
     owned_frames: bool,
@@ -99,6 +100,7 @@ pub struct WgpuRenderBackend<T: RenderTarget> {
     small_meshes: crate::mesh::SmallMeshCache,
     definition_meshes: crate::mesh::DefinitionMeshes,
     filtered_tiles: Option<crate::filtered_tiles::FilteredTiles>,
+    filter_groups: Option<Arc<crate::bitmap_cache::groups::Groups>>,
     retained_bitmaps: Option<Arc<crate::bitmap_cache::RetainedBitmaps>>,
     #[cfg(target_os = "linux")]
     pool_trim_counts: Option<[u64; 6]>,
@@ -389,6 +391,9 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
         let filtered_tiles = std::env::var_os("RUFFLE_FILTERED_TILES")
             .is_none_or(|value| value == "1")
             .then(|| crate::filtered_tiles::FilteredTiles::new(descriptors.runtime.scheduler()));
+        let filter_groups = std::env::var_os("RUFFLE_FILTER_GROUPS")
+            .is_none_or(|s| s != "0")
+            .then(|| crate::bitmap_cache::groups::Groups::new(descriptors.runtime.scheduler()));
         let retained_bitmaps = std::env::var_os("RUFFLE_INDEXED_BITMAP_LEASES")
             .is_none_or(|value| value == "1")
             .then(|| crate::bitmap_cache::RetainedBitmaps::new(descriptors.runtime.scheduler()));
@@ -423,12 +428,14 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
             stage_frame: None,
             pipeline_session: 0,
             pipeline_frame_number: 0,
+            bitmap_stream: crate::bitmap_stream::Stream::default(),
             surface,
             display_enhancer: None,
             meshes: Vec::new(),
             small_meshes: Default::default(),
             definition_meshes: Default::default(),
             filtered_tiles,
+            filter_groups,
             retained_bitmaps,
             #[cfg(target_os = "linux")]
             pool_trim_counts: std::env::var_os("RUFFLE_VK_POOL_TRIM").map(|_| [0; 6]),
@@ -891,10 +898,16 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
     }
 
     fn decode_bitmap_symbol(
-        &self,
+        &mut self,
         source: ruffle_render::bitmap::EncodedBitmap<'_>,
         size: ruffle_render::bitmap::BitmapSize,
+        frame: Option<ruffle_render::bitmap::FrameSource>,
     ) -> Result<ruffle_render::bitmap::Bitmap<'static>, ruffle_render::error::Error> {
+        if let Some(frame) = frame
+            && self.bitmap_stream.accepts(size)
+        {
+            return self.bitmap_stream.decode(frame, size, || source.decode());
+        }
         if let Some(store) = self.descriptors.device.decoded_store() {
             store.decode(source, size)
         } else {
@@ -907,6 +920,7 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
                 .device
                 .begin_movie_session(data, header, self.surface.quality());
         self.pipeline_frame_number = 0;
+        self.bitmap_stream.clear();
     }
 
     fn health(&self) -> &ruffle_render::error::RendererHealth {
@@ -1083,6 +1097,10 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
     }
 
     fn prepare_frame(&mut self) -> Result<bool, crate::gpu_runtime::RenderFailure> {
+        self.bitmap_stream.begin_frame();
+        if let Some(groups) = &self.filter_groups {
+            groups.begin_frame();
+        }
         while self.descriptors.runtime.pressure() >= ruffle_memory::PressureLevel::High
             && self.shape_cache.evict_oldest()
         {}

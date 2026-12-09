@@ -705,6 +705,10 @@ impl<'gc> Script<'gc> {
         self.0.globals.instance_class()
     }
 
+    pub(super) fn globals_initialized(self) -> bool {
+        self.0.initialized.get()
+    }
+
     /// Return the global scope for the script.
     ///
     /// If the script has not yet been initialized, this will initialize it on

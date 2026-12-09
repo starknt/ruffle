@@ -46,7 +46,26 @@ fn verified_accessors_read_current_slots_and_preserve_dispatch_and_errors() {
     );
     let hits =
         metrics.snapshot().lifecycle.values[Phase::Frame as usize][Count::FastAccessorHit as usize];
-    if !cfg!(feature = "avm_debug") {
+    if !cfg!(any(feature = "avm_debug", feature = "tracy_avm")) {
+        let counts = metrics.snapshot().lifecycle.values[Phase::Frame as usize];
+        assert!(
+            counts[Count::NumericAccessorHit as usize] >= 1,
+            "no guarded numeric reads"
+        );
+        assert!(
+            counts[Count::NumericPredicateHit as usize] >= 4,
+            "no guarded filter predicate"
+        );
+        assert!(
+            counts[Count::ForwardGetterHit as usize] >= 2,
+            "forwarded reads never used a verified getter"
+        );
+        assert!(
+            counts[Count::GuardedLookupHit as usize] >= 3,
+            "dynamic reads never used the guarded lookup"
+        );
+    }
+    if !cfg!(any(feature = "avm_debug", feature = "tracy_avm")) {
         assert!(
             hits >= 3,
             "verified getter repeats must use the fast path, got {hits}"
@@ -88,7 +107,7 @@ fn verified_accessors_read_current_slots_and_preserve_dispatch_and_errors() {
                 .unwrap(),
             Value::Integer(37)
         ));
-        let enabled = !cfg!(feature = "avm_debug");
+        let enabled = !cfg!(any(feature = "avm_debug", feature = "tracy_avm"));
         assert_eq!(
             hits() - before,
             u64::from(enabled),
@@ -128,5 +147,71 @@ fn verified_accessors_read_current_slots_and_preserve_dispatch_and_errors() {
                 .unwrap(),
             Value::Integer(37)
         ));
+    });
+}
+
+#[test]
+fn native_leaf_calls_validate_arguments_and_preserve_the_caller() {
+    use super::function::FunctionArgs;
+    let metrics = RenderMetrics::default();
+    let _profile = enter(Some(&metrics));
+    let movie = SwfMovieData::from_data(
+        include_bytes!("../../../tests/tests/swfs/avm2/fast_accessor/test.swf"),
+        "file:///leaf-test.swf".into(),
+        None,
+        None,
+    )
+    .unwrap();
+    let owner = PlayerBuilder::new()
+        .with_movie(movie)
+        .with_autoplay(true)
+        .build();
+    let mut player = owner.lock().unwrap();
+    assert!(player.preload(&mut ExecutionLimit::none()));
+    player.run_frame();
+    player.mutate_with_update_context(|context| {
+        let root: Value<'_> = context.stage.root_clip().unwrap().object2().unwrap().into();
+        let contains = AvmString::new_utf8(context.gc(), "contains");
+        let visible = AvmString::new_utf8(context.gc(), "visible");
+        let mut activation = Activation::from_nothing(context);
+        let hits = || {
+            metrics.snapshot().lifecycle.values[Phase::Frame as usize]
+                [Count::NativeLeafHit as usize]
+        };
+        macro_rules! call {
+            ($args:expr) => {
+                root.call_public_property(
+                    contains,
+                    FunctionArgs::from_slice($args),
+                    &mut activation,
+                )
+            };
+        }
+        assert!(matches!(call!(&[root]), Ok(Value::Bool(true))));
+        assert!(matches!(
+            root.get_public_property(visible, &mut activation),
+            Ok(Value::Bool(true))
+        ));
+        let before = hits();
+        assert!(call!(&[Value::Null]).is_err());
+        assert!(call!(&[Value::Integer(7)]).is_err());
+        assert!(call!(&[]).is_err());
+        assert_eq!(hits(), before);
+        assert!(matches!(call!(&[root]), Ok(Value::Bool(true))));
+        root.set_public_property(visible, Value::Bool(false), &mut activation)
+            .unwrap();
+        assert!(matches!(
+            root.get_public_property(visible, &mut activation),
+            Ok(Value::Bool(false))
+        ));
+        assert!(activation.avm2().call_stack().borrow().is_empty());
+        assert_eq!(
+            hits() - before,
+            if cfg!(any(feature = "avm_debug", feature = "tracy_avm")) {
+                0
+            } else {
+                2
+            }
+        );
     });
 }

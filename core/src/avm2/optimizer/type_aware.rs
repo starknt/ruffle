@@ -2274,6 +2274,7 @@ fn maybe_optimize_static_call<'gc>(
         && let MethodKind::Native {
             native_method,
             fast_call: true,
+            ..
         } = speculated_method.method_kind()
         && declared_params.len() == passed_args.len()
     {

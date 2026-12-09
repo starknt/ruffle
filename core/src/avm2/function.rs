@@ -241,7 +241,7 @@ pub fn exec<'gc>(
     callee: Option<FunctionObject<'gc>>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     if let Some(result) =
-        super::fast_accessor::try_exec(method, receiver, user_arguments, activation)
+        super::fast_accessor::try_exec(method, scope, receiver, user_arguments, activation)
     {
         return result;
     }
@@ -250,7 +250,29 @@ pub fn exec<'gc>(
     let caller_dxns = activation.default_xml_namespace();
 
     let ret = match method.method_kind() {
-        MethodKind::Native { native_method, .. } => {
+        MethodKind::Native {
+            native_method,
+            leaf,
+            ..
+        } => {
+            if *leaf
+                && activation
+                    .context
+                    .avm2
+                    .stack
+                    .fits_initial(user_arguments.len())
+                && can_call_leaf(method, receiver, user_arguments)
+            {
+                // Argument types, stack space and the non-reentrant native
+                // implementation have been checked. No locals are needed.
+                let result = native_method(activation, receiver, user_arguments);
+                #[cfg(feature = "lifecycle_counts")]
+                ruffle_render::profile::lifecycle::add(
+                    ruffle_render::profile::lifecycle::Count::NativeLeafHit,
+                    1,
+                );
+                return result;
+            }
             let declared_arg_count = method.signature().len();
 
             // We must initialize the stack frame here so the lifetime works out
@@ -456,4 +478,40 @@ pub fn display_function<'gc>(output: &mut WString, method: Method<'gc>) {
     }
 
     output.push_utf8("()");
+}
+
+/// Only playerglobal natives annotated NativeLeaf may use the caller's
+/// activation. They must not inspect it, throw or re-enter the VM with
+/// these inputs. The first invocation still resolves the original signature.
+fn can_call_leaf<'gc>(
+    method: Method<'gc>,
+    receiver: Value<'gc>,
+    args: FunctionArgs<'_, 'gc>,
+) -> bool {
+    if cfg!(any(feature = "avm_debug", feature = "tracy_avm")) {
+        return false;
+    }
+    let Some(params) = method.resolved_params_if_ready() else {
+        return false;
+    };
+    if args.len() != params.len() || method.is_variadic() {
+        return false;
+    }
+    match params {
+        // Array.length and display list getters.
+        [] => receiver.as_object().is_some(),
+        // DisplayObjectContainer.contains(null) throws. Failed type checks
+        // and missing inputs must still run normal parameter processing.
+        [arg] if let Some(class) = arg.param_type => {
+            matches!(args.get_at(0), Value::Object(_)) && args.get_at(0).is_of_type(class)
+        }
+        // Object.hasOwnProperty: avoid ToString hooks and exotic objects.
+        [_] => {
+            matches!(
+                receiver,
+                Value::Object(super::object::Object::ScriptObject(_))
+            ) && matches!(args.get_at(0), Value::String(_))
+        }
+        _ => false,
+    }
 }

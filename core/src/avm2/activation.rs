@@ -949,10 +949,23 @@ impl<'a, 'gc> Activation<'a, 'gc> {
         Err(original_error)
     }
 
+    const CHECK_INTERVAL: u32 = 10_000;
+
+    /// Account for a non-reentrant read without skipping a renderer-health
+    /// or execution deadline check. On failure the VM runs the original code.
+    pub(super) fn try_charge_read(&mut self, checks: u32) -> bool {
+        let actions = &mut *self.context.actions_since_timeout_check;
+        if actions.saturating_add(checks) >= Self::CHECK_INTERVAL {
+            return false;
+        }
+        *actions += checks;
+        true
+    }
+
     #[inline(always)]
     pub(super) fn timeout_check(&mut self) -> Result<(), Error<'gc>> {
         *self.context.actions_since_timeout_check += 1;
-        if *self.context.actions_since_timeout_check >= 10000 {
+        if *self.context.actions_since_timeout_check >= Self::CHECK_INTERVAL {
             self.context.renderer_health.check()?;
             *self.context.actions_since_timeout_check = 0;
             if self.context.update_start.elapsed() >= self.context.max_execution_duration {
