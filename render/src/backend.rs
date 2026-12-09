@@ -42,6 +42,12 @@ pub enum BitmapUsage {
     Excluded,
 }
 
+/// An optional host correction for a shape's immutable bitmap fill. The
+/// selector sees the SWF character id and the encoded symbol's content id.
+/// Only matching fills get a private buffer of premultiplied RGBA pixels.
+pub type BitmapFillSelector = fn(u16, &[u8; 32]) -> Option<BitmapFillFilter>;
+pub type BitmapFillFilter = fn(u32, u32, &mut [[u8; 4]]);
+
 /// Outcome of the stage submission. GPU completion and window presentation occur separately.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FrameOutcome {
@@ -92,6 +98,9 @@ pub trait RenderBackend: Any {
         _frame: Option<crate::bitmap::FrameSource>,
     ) -> Result<Bitmap<'static>, Error> {
         source.decode()
+    }
+    fn bitmap_fill_selector(&self) -> Option<BitmapFillSelector> {
+        None
     }
     fn display_classifier(&self) -> Option<crate::transform::DisplayClassifier> {
         None

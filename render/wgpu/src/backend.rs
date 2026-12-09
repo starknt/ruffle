@@ -21,6 +21,7 @@ use ruffle_render::backend::{
     BitmapCacheEntry, Context3D, Context3DProfile, PixelBenderOutput, PixelBenderPending,
     PixelBenderTarget,
 };
+pub use ruffle_render::backend::{BitmapFillFilter, BitmapFillSelector};
 use ruffle_render::backend::{RenderBackend, ShapeHandle, ViewportDimensions};
 use ruffle_render::bitmap::{
     Bitmap, BitmapBufRead, BitmapFormat, BitmapHandle, BitmapSource, PixelRegion, RgbaBufRead,
@@ -94,6 +95,7 @@ pub struct WgpuRenderBackend<T: RenderTarget> {
     packet_key: PacketKey,
     pending_stage: Option<PendingStage>,
     owned_frames: bool,
+    bitmap_fill_selector: Option<BitmapFillSelector>,
     display_enhancer: Option<Arc<dyn crate::display_bitmap::DisplayBitmapEnhancer>>,
     surface: Surface,
     meshes: Vec<Mesh>,
@@ -430,6 +432,7 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
             pipeline_frame_number: 0,
             bitmap_stream: crate::bitmap_stream::Stream::default(),
             surface,
+            bitmap_fill_selector: None,
             display_enhancer: None,
             meshes: Vec::new(),
             small_meshes: Default::default(),
@@ -451,9 +454,11 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
         })
     }
 
-    /// Limit retained, reconstructible symbol uploads. In-flight commands and
-    /// writable bitmaps are separate owners and are not constrained by this cache.
-    /// A zero or absent limit disables the cache for focused renderer tests.
+    /// Install before loading movies. Shape handles retain their selected fills.
+    pub fn set_bitmap_fill_selector(&mut self, select: BitmapFillSelector) {
+        self.bitmap_fill_selector = Some(select);
+    }
+
     pub fn set_display_bitmap_enhancer(
         &mut self,
         enhancer: Arc<dyn crate::display_bitmap::DisplayBitmapEnhancer>,
@@ -461,6 +466,9 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
         self.display_enhancer = Some(enhancer);
     }
 
+    /// Limit retained, reconstructible symbol uploads. In-flight commands and
+    /// writable bitmaps are separate owners and are not constrained by this cache.
+    /// A zero or absent limit disables the cache for focused renderer tests.
     pub fn set_immutable_bitmap_cache_limit(&mut self, limit: Option<u64>) {
         self.bitmap_residency = limit.filter(|limit| *limit > 0).map(|limit| {
             Arc::new(crate::bitmap_residency::BitmapResidency::with_runtime(
@@ -1157,6 +1165,10 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
                 ))
             });
         self.submit_inline_frame(clear, commands, cache_entries)
+    }
+
+    fn bitmap_fill_selector(&self) -> Option<BitmapFillSelector> {
+        self.bitmap_fill_selector
     }
 
     fn display_classifier(&self) -> Option<ruffle_render::transform::DisplayClassifier> {

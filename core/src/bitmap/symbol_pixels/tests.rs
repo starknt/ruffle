@@ -215,6 +215,7 @@ pub struct TestRenderer {
     dimensions: ViewportDimensions,
     pub(crate) compact_bitmaps: bool,
     managed: bool,
+    fill_selector: Option<ruffle_render::backend::BitmapFillSelector>,
     retained: Option<BitmapHandle>,
     registrations: usize,
     pub(crate) loader_uploads: Rc<std::cell::RefCell<Vec<ruffle_render::bitmap::LoaderRequest>>>,
@@ -243,6 +244,10 @@ struct NullShapeHandle;
 impl ShapeHandleImpl for NullShapeHandle {}
 
 impl RenderBackend for TestRenderer {
+    fn bitmap_fill_selector(&self) -> Option<ruffle_render::backend::BitmapFillSelector> {
+        self.fill_selector
+    }
+
     fn supports_compact_bitmap(&self, _width: u32, _height: u32) -> bool {
         self.compact_bitmaps
     }
@@ -522,23 +527,25 @@ fn source() -> Rc<SymbolImage> {
 }
 
 fn source_with_id(id: u16) -> Rc<SymbolImage> {
+    Rc::new(SymbolImage::new(None, compressed_source(id)))
+}
+
+fn compressed_source(id: u16) -> CompressedBitmap {
     let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
     encoder.write_all(&[255, 12, 34, 56]).unwrap();
-    Rc::new(SymbolImage::new(
-        None,
-        CompressedBitmap::lossless(
-            &crate::tag_utils::SwfMovieData::empty(10, None),
-            swf::DefineBitsLossless {
-                version: 2,
-                id,
-                format: swf::BitmapFormat::Rgb32,
-                width: 1,
-                height: 1,
-                data: Borrowed::Owned(encoder.finish().unwrap()),
-            },
-        ),
-    ))
+    CompressedBitmap::lossless(
+        &crate::tag_utils::SwfMovieData::empty(10, None),
+        swf::DefineBitsLossless {
+            version: 2,
+            id,
+            format: swf::BitmapFormat::Rgb32,
+            width: 1,
+            height: 1,
+            data: Borrowed::Owned(encoder.finish().unwrap()),
+        },
+    )
 }
+
 pub(in crate::bitmap) fn grid_renderer() -> TestRenderer {
     let mut backend = renderer(false);
     backend.regional = true;
@@ -556,6 +563,7 @@ pub(crate) fn renderer(managed: bool) -> TestRenderer {
             scale_factor: 1.0,
         },
         managed,
+        fill_selector: None,
         retained: None,
         registrations: 0,
         loader_uploads: Default::default(),
@@ -665,6 +673,38 @@ fn evicted_symbol_can_release_its_gpu_view_while_as3_pixels_remain_alive() {
     let rebuilt = pixels.view(&mut renderer).unwrap().unwrap();
     assert_eq!(rgba(&rebuilt), [12, 34, 56, 255]);
     assert_eq!(renderer.registrations, 2);
+}
+
+#[test]
+fn filtered_shape_fill_is_reused_and_never_replaces_the_symbol_view() {
+    use crate::character::BitmapCharacter;
+    let mut backend = renderer(true);
+    backend.fill_selector = Some(|id, _| {
+        (id == 7).then_some(|w, h, pixels| {
+            assert_eq!((w, h), (1, 1));
+            pixels[0] = [1, 2, 3, 4];
+        })
+    });
+    let character = |character_id| {
+        BitmapCharacter::new(
+            ruffle_memory::SymbolId {
+                movie_id: 1,
+                character_id,
+            },
+            compressed_source(character_id),
+        )
+    };
+    let light = character(7);
+    let fill = light.bitmap_handle(&mut backend).unwrap();
+    assert_eq!(rgba(&fill), [1, 2, 3, 4]);
+    assert_eq!(light.bitmap_handle(&mut backend).unwrap(), fill);
+    let original = light.symbol_image().view(&mut backend).unwrap();
+    assert_eq!(rgba(&original), [12, 34, 56, 255]);
+    assert_eq!(backend.registrations, 2);
+    let other = character(8);
+    let normal = other.symbol_image().view(&mut backend).unwrap();
+    assert_eq!(other.bitmap_handle(&mut backend).unwrap(), normal);
+    assert_eq!(rgba(&normal), [12, 34, 56, 255]);
 }
 
 #[test]

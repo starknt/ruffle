@@ -81,6 +81,10 @@ impl<'gc> BitmapCharacter<'gc> {
         if let Some(handle) = self.handle.get() {
             return Ok(handle.clone());
         }
+        if let Some(fill) = self.compressed.filtered_fill(backend)? {
+            let _ = self.handle.set(fill.clone());
+            return Ok(fill);
+        }
         let new_handle = self.compressed.view(backend)?;
         if !backend.cache_immutable_bitmap(&new_handle) {
             let _ = self.handle.set(new_handle.clone());

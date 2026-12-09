@@ -80,6 +80,39 @@ impl SymbolImage {
         })
     }
 
+    fn decode_for_renderer(
+        &self,
+        renderer: &mut dyn RenderBackend,
+    ) -> Result<Bitmap<'static>, ruffle_render::error::Error> {
+        let size = self.data.size();
+        self.data
+            .with_encoded(|source| renderer.decode_bitmap_symbol(source, size, self.frame_source()))
+    }
+
+    /// Keep a corrected shape fill separate from the shared BitmapData view.
+    /// Decode through the normal cache, then edit only the owned upload.
+    pub(crate) fn filtered_fill(
+        &self,
+        renderer: &mut dyn RenderBackend,
+    ) -> Result<Option<BitmapHandle>, ruffle_render::error::Error> {
+        let (Some(select), Some(symbol)) = (renderer.bitmap_fill_selector(), self.symbol) else {
+            return Ok(None);
+        };
+        let Some(filter) = select(symbol.character_id, &self.data.content.0) else {
+            return Ok(None);
+        };
+        let decoded = self.decode_for_renderer(renderer)?.to_rgba();
+        let (w, h) = (decoded.width(), decoded.height());
+        let mut pixels = decoded.into_buf().into_owned();
+        filter(w, h, pixels.as_chunks_mut::<4>().0);
+        let bitmap = Bitmap::new(w, h, BitmapFormat::Rgba, pixels);
+        ruffle_memory::SymbolId::enter(self.symbol, || {
+            renderer
+                .register_bitmap_with_usage(bitmap, ruffle_render::backend::BitmapUsage::Excluded)
+        })
+        .map(Some)
+    }
+
     pub(crate) fn view(
         &self,
         renderer: &mut dyn RenderBackend,
@@ -87,10 +120,7 @@ impl SymbolImage {
         if let Some(h) = self.view.borrow().as_ref().and_then(Weak::upgrade) {
             return Ok(BitmapHandle(h));
         }
-        let size = self.data.size();
-        let decoded = self.data.with_encoded(|source| {
-            renderer.decode_bitmap_symbol(source, size, self.frame_source())
-        })?;
+        let decoded = self.decode_for_renderer(renderer)?;
         let h = ruffle_memory::SymbolId::enter(self.symbol, || {
             renderer
                 .register_bitmap_with_usage(decoded, ruffle_render::backend::BitmapUsage::Symbol)
