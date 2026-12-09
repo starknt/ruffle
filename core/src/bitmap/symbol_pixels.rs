@@ -70,6 +70,16 @@ impl SymbolImage {
             view: Default::default(),
         }
     }
+    pub(crate) fn frame_source(&self) -> Option<ruffle_render::bitmap::FrameSource> {
+        let id = self.symbol?;
+        matches!(&**self.data, CompressedBitmap::Jpeg { alpha: Some(_), .. }).then(|| {
+            ruffle_render::bitmap::FrameSource {
+                id,
+                decoder: std::sync::Arc::<EncodedSymbol>::downgrade(&self.data),
+            }
+        })
+    }
+
     pub(crate) fn view(
         &self,
         renderer: &mut dyn RenderBackend,
@@ -79,19 +89,7 @@ impl SymbolImage {
         }
         let size = self.data.size();
         let decoded = self.data.with_encoded(|source| {
-            let frame = self
-                .symbol
-                .filter(|_| {
-                    matches!(
-                        source,
-                        ruffle_render::bitmap::EncodedBitmap::Jpeg { alpha: Some(_), .. }
-                    )
-                })
-                .map(|id| ruffle_render::bitmap::FrameSource {
-                    id,
-                    decoder: std::sync::Arc::<EncodedSymbol>::downgrade(&self.data),
-                });
-            renderer.decode_bitmap_symbol(source, size, frame)
+            renderer.decode_bitmap_symbol(source, size, self.frame_source())
         })?;
         let h = ruffle_memory::SymbolId::enter(self.symbol, || {
             renderer

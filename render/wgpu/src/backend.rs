@@ -897,6 +897,14 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
         Some(self.descriptors.runtime.memory_device())
     }
 
+    fn define_bitmap_frame(
+        &mut self,
+        frame: ruffle_render::bitmap::FrameSource,
+        size: ruffle_render::bitmap::BitmapSize,
+    ) {
+        self.bitmap_stream.define(frame, size);
+    }
+
     fn decode_bitmap_symbol(
         &mut self,
         source: ruffle_render::bitmap::EncodedBitmap<'_>,

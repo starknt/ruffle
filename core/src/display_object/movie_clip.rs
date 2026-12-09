@@ -4143,7 +4143,7 @@ impl<'gc, 'a> MovieClipShared<'gc> {
         let jpeg = reader.read_define_bits_jpeg_3(version)?;
         let (width, height) = ruffle_render::utils::decode_define_bits_jpeg_dimensions(jpeg.data)?;
 
-        let bitmap = Character::Bitmap(Gc::new(
+        let bitmap = Gc::new(
             context.gc(),
             BitmapCharacter::new(
                 self.movie().symbol_id(jpeg.id),
@@ -4154,9 +4154,16 @@ impl<'gc, 'a> MovieClipShared<'gc> {
                     height,
                 },
             ),
-        ));
-        self.library_mut(context)
-            .register_character(jpeg.id, bitmap);
+        );
+        if self
+            .library_mut(context)
+            .register_character(jpeg.id, Character::Bitmap(bitmap))
+            && let Some(frame) = bitmap.symbol_image().frame_source()
+        {
+            context
+                .renderer
+                .define_bitmap_frame(frame, bitmap.compressed().size());
+        }
         Ok(())
     }
 

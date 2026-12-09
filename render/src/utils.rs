@@ -184,6 +184,32 @@ fn decode_jpeg_dimensions(jpeg_data: &[u8]) -> Result<(u16, u16), Error> {
     Ok((metadata.width, metadata.height))
 }
 
+/// Flash clamps JPEG3/4 colors to the supplied alpha (#6893). A fully
+/// transparent block therefore already has its final value in a zeroed
+/// destination, even if the JPEG underneath contains nonzero RGB.
+fn jpeg_rgba(rgb: &[[u8; 3]], alpha: &[u8]) -> Vec<u8> {
+    #[inline]
+    fn expand(out: &mut [[u8; 4]], rgb: &[[u8; 3]], alpha: &[u8]) {
+        for ((dst, src), &a) in out.iter_mut().zip(rgb).zip(alpha) {
+            *dst = [src[0].min(a), src[1].min(a), src[2].min(a), a];
+        }
+    }
+
+    const BLOCK: usize = 16;
+    debug_assert_eq!(rgb.len(), alpha.len());
+    let mut rgba = vec![0; alpha.len() * 4];
+    let (out, tail) = rgba.as_chunks_mut::<4>().0.as_chunks_mut::<BLOCK>();
+    let (colors, last_rgb) = rgb.as_chunks::<BLOCK>();
+    let (opacity, last_alpha) = alpha.as_chunks::<BLOCK>();
+    for ((dst, src), a) in out.iter_mut().zip(colors).zip(opacity) {
+        if *a != [0; BLOCK] {
+            expand(dst, src, a);
+        }
+    }
+    expand(tail, last_rgb, last_alpha);
+    rgba
+}
+
 /// Decodes a JPEG with optional alpha data.
 /// The decoded bitmap will have pre-multiplied alpha.
 fn decode_jpeg(jpeg_data: &[u8], alpha_data: Option<&[u8]>) -> Result<Bitmap<'static>, Error> {
@@ -233,18 +259,7 @@ fn decode_jpeg(jpeg_data: &[u8], alpha_data: Option<&[u8]>) -> Result<Bitmap<'st
             .map_err(Error::InvalidZlibCompression)?;
 
         if alpha.len() == pixels {
-            let mut rgba = vec![0; pixels * 4];
-            // Incorrect JPEG3s may have colors greater than their alpha
-            // (#6893). Flash clamps them. DefineBitsLossless does not.
-            for ((out, rgb), &a) in rgba
-                .as_chunks_mut::<4>()
-                .0
-                .iter_mut()
-                .zip(decoded_data.as_chunks::<3>().0)
-                .zip(&alpha)
-            {
-                *out = [rgb[0].min(a), rgb[1].min(a), rgb[2].min(a), a];
-            }
+            let rgba = jpeg_rgba(decoded_data.as_chunks::<3>().0, &alpha);
             return Ok(Bitmap::new(
                 metadata.width.into(),
                 metadata.height.into(),
@@ -570,6 +585,33 @@ mod jpeg_alpha_tests {
     use crate::bitmap::BitmapFormat;
     use flate2::write::ZlibEncoder;
     use std::io::Write;
+
+    #[test]
+    fn jpeg_alpha_preserves_sparse_blocks_mixed_edges_and_unaligned_tails() {
+        // Rows need not start on a block boundary. Exercise a partial tail
+        // of every length, including a nonzero pixel immediately after a run.
+        for n in 0..=99 {
+            let rgb = (0..n)
+                .map(|i| [255, (i * 17) as u8, (i * 53 + 7) as u8])
+                .collect::<Vec<_>>();
+            for offset in [0, 1, 15] {
+                let alpha = (0..n)
+                    .map(|i| match (i + offset) % 48 {
+                        0 => 1,
+                        1 => 255,
+                        2..=15 => (i * 29) as u8,
+                        _ => 0,
+                    })
+                    .collect::<Vec<_>>();
+                let expected = rgb
+                    .iter()
+                    .zip(&alpha)
+                    .flat_map(|(p, &a)| [p[0].min(a), p[1].min(a), p[2].min(a), a])
+                    .collect::<Vec<_>>();
+                assert_eq!(super::jpeg_rgba(&rgb, &alpha), expected);
+            }
+        }
+    }
 
     #[test]
     fn jpeg3_alpha_clamps_all_channels_and_preserves_rgb_fallback() {

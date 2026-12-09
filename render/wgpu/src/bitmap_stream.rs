@@ -8,9 +8,9 @@ use std::num::NonZeroUsize;
 use std::sync::{Arc, OnceLock, Weak};
 
 const LOOKAHEAD: usize = 3;
-const JOBS: usize = 8;
+const JOBS: usize = 12;
 const MAX_BYTES: u64 = 32 << 20;
-const EXPIRE: u64 = 9;
+const EXPIRE: u64 = 16;
 
 struct Frame {
     source: FrameSource,
@@ -78,6 +78,102 @@ impl Stream {
         self.enabled && (4 << 20 < Self::bytes(size)) && Self::bytes(size) <= MAX_BYTES
     }
 
+    pub fn define(&mut self, source: FrameSource, size: BitmapSize) {
+        if !self.accepts(size) {
+            return;
+        }
+        let id = source.id;
+        // A stale worker must never publish pixels for a redefined symbol.
+        self.tickets.retain(|ticket| ticket.id != id);
+        self.frames.put(
+            id,
+            Frame {
+                source,
+                size,
+                next: None,
+                confidence: 0,
+            },
+        );
+    }
+
+    // The sequence may be entered at either end, or in the middle after
+    // some images were already resident on the GPU. Only use live definitions
+    // of the same size from this movie. Nothing is queued at definition time.
+    fn seed_run(&mut self, prev: Option<SymbolId>, id: SymbolId, size: BitmapSize) {
+        // A run inferred from just one endpoint is provisional. Playback
+        // may start on its last frame and immediately wrap the other way.
+        if self
+            .frames
+            .peek(&id)
+            .is_none_or(|f| f.next.is_some() && (f.confidence != 0 || prev.is_none()))
+        {
+            return;
+        }
+        let matches = |character_id| {
+            self.frames
+                .peek(&SymbolId { character_id, ..id })
+                .is_some_and(|f| {
+                    f.size.width == size.width
+                        && f.size.height == size.height
+                        && f.source.decoder.strong_count() > 0
+                })
+        };
+        let mut lo = id.character_id;
+        let mut hi = lo;
+        while lo > 0 && matches(lo - 1) {
+            lo -= 1;
+        }
+        while hi < u16::MAX && matches(hi + 1) {
+            hi += 1;
+        }
+        if hi - lo < 3 {
+            return;
+        }
+        let descending = match prev {
+            Some(p) if p.movie_id == id.movie_id && (lo..=hi).contains(&p.character_id) => {
+                // GPU hits can hide a step. Accept a single skip, including
+                // across the loop boundary, only if the direction is unambiguous.
+                let count = u32::from(hi - lo) + 1;
+                let forward =
+                    (u32::from(id.character_id) + count - u32::from(p.character_id)) % count;
+                let backward = count - forward;
+                if forward == 0 || forward == backward || forward.min(backward) > 2 {
+                    return;
+                }
+                backward < forward
+            }
+            // A single still image must not warm its neighbours. With at
+            // least eight matching frames and an endpoint, try the interior.
+            None if hi - lo >= 7 && (id.character_id == lo || id.character_id == hi) => {
+                id.character_id == hi
+            }
+            _ => return,
+        };
+        for n in lo..=hi {
+            let character_id = if descending {
+                if n == lo { hi } else { n - 1 }
+            } else if n == hi {
+                lo
+            } else {
+                n + 1
+            };
+            let frame = self
+                .frames
+                .peek_mut(&SymbolId {
+                    character_id: n,
+                    ..id
+                })
+                .unwrap();
+            // One earlier non-adjacent observation can be a skipped frame.
+            // Preserve successors confirmed by repeated observations.
+            if frame.confidence < 2 {
+                frame.next = Some(SymbolId { character_id, ..id });
+                // Only a second observation can confirm the direction.
+                frame.confidence = if prev.is_some() { 2 } else { 0 };
+            }
+        }
+    }
+
     pub fn clear(&mut self) {
         self.tickets.clear();
         self.last.clear();
@@ -127,30 +223,44 @@ impl Stream {
             w.bitmap_stream_hits += u64::from(prepared.is_some());
             w.bitmap_stream_late += u64::from(predicted && prepared.is_none());
         });
-        let bitmap = match prepared {
-            Some(ready) => ready.bitmap,
-            None => fallback()?,
+        let valid = |bitmap: &Bitmap<'_>| {
+            bitmap.format() == BitmapFormat::Rgba
+                && bitmap.width() == size.width
+                && bitmap.height() == size.height
         };
-        if bitmap.format() != BitmapFormat::Rgba
-            || bitmap.width() != size.width
-            || bitmap.height() != size.height
-            || !self.accepts(size)
-        {
+        if !known {
+            let bitmap = fallback()?;
+            if valid(&bitmap) && self.accepts(size) {
+                self.define(source, size);
+                self.predict(id, size);
+            }
             return Ok(bitmap);
         }
-        if !known {
-            self.frames.put(
-                id,
-                Frame {
-                    source,
-                    size,
-                    next: None,
-                    confidence: 0,
-                },
-            );
+
+        // Return the consumed slot to the budget before admitting a successor.
+        // On a cold miss, overlap the next decode with the current one.
+        let bitmap = prepared.map(|ready| ready.bitmap);
+        self.predict(id, size);
+        if let Some(bitmap) = bitmap {
+            return Ok(bitmap);
         }
-        if let Some((previous, tick)) = self.last.put(id.movie_id, (id, self.tick))
-            && self.tick.wrapping_sub(tick) <= EXPIRE
+        let result = fallback();
+        if !result.as_ref().is_ok_and(valid) {
+            self.frames.pop(&id);
+            self.last.pop(&id.movie_id);
+            self.tickets.retain(|t| t.id.movie_id != id.movie_id);
+        }
+        result
+    }
+
+    fn predict(&mut self, id: SymbolId, size: BitmapSize) {
+        let prev = self
+            .last
+            .put(id.movie_id, (id, self.tick))
+            .filter(|&(_, tick)| self.tick.wrapping_sub(tick) <= EXPIRE)
+            .map(|(previous, _)| previous);
+        self.seed_run(prev, id, size);
+        if let Some(previous) = prev
             && previous != id
             && let Some(old) = self.frames.get_mut(&previous)
         {
@@ -183,7 +293,6 @@ impl Stream {
                 break;
             }
         }
-        Ok(bitmap)
     }
 
     fn schedule(&mut self, id: SymbolId) -> bool {
@@ -344,6 +453,244 @@ mod tests {
                 .character_id,
             2
         );
+    }
+
+    #[test]
+    fn first_pass_prefetches_defined_neighbors_without_decoding_unseen_movies() {
+        let manager = MemoryManager::new(512 << 20);
+        let sources: Vec<_> = (0..7).map(|i| Arc::new(Decoder(i))).collect();
+        let mut stream = Stream::default();
+        let mut calls = 0;
+        manager.player().enter(|| {
+            for id in 1..=6 {
+                let id = SymbolId {
+                    movie_id: 1,
+                    character_id: id,
+                };
+                stream.define(
+                    FrameSource {
+                        id,
+                        decoder: Arc::<Decoder>::downgrade(&sources[usize::from(id.character_id)]),
+                    },
+                    SIZE,
+                );
+            }
+            assert!(stream.tickets.is_empty());
+            stream.begin_frame();
+            next(&mut stream, &sources, 6, &mut calls);
+            stream.begin_frame();
+            next(&mut stream, &sources, 5, &mut calls);
+            assert!(stream.tickets.iter().any(|t| t.id.character_id == 4));
+            assert!(stream.tickets.iter().any(|t| t.id.character_id == 3));
+            assert!(stream.tickets.iter().all(|t| t.id.movie_id == 1));
+        });
+    }
+
+    fn announce(
+        stream: &mut Stream,
+        movie_id: u64,
+        character_id: u16,
+        src: &Arc<Decoder>,
+        size: BitmapSize,
+    ) {
+        stream.define(
+            FrameSource {
+                id: SymbolId {
+                    movie_id,
+                    character_id,
+                },
+                decoder: Arc::<Decoder>::downgrade(src),
+            },
+            size,
+        );
+    }
+
+    #[test]
+    fn definitions_are_weak_and_do_not_bridge_gaps_or_other_movies() {
+        let source = Arc::new(Decoder(1));
+        let mut stream = Stream::default();
+        let key = |character_id| SymbolId {
+            movie_id: 1,
+            character_id,
+        };
+        for n in [1, 2, 4, 5] {
+            announce(&mut stream, 1, n, &source, SIZE);
+        }
+        announce(&mut stream, 2, 3, &source, SIZE);
+        stream.seed_run(Some(key(1)), key(2), SIZE);
+        assert!(stream.frames.peek(&key(2)).unwrap().next.is_none());
+        announce(
+            &mut stream,
+            1,
+            3,
+            &source,
+            BitmapSize {
+                width: SIZE.width + 1,
+                ..SIZE
+            },
+        );
+        stream.seed_run(Some(key(1)), key(2), SIZE);
+        assert!(stream.frames.peek(&key(2)).unwrap().next.is_none());
+        announce(&mut stream, 1, 3, &Arc::new(Decoder(3)), SIZE);
+        stream.seed_run(Some(key(1)), key(2), SIZE);
+        assert!(stream.frames.peek(&key(2)).unwrap().next.is_none());
+        announce(&mut stream, 1, 3, &source, SIZE);
+        stream.seed_run(Some(key(1)), key(2), SIZE);
+        assert_eq!(stream.frames.peek(&key(2)).unwrap().next, Some(key(3)));
+        assert_eq!(stream.frames.peek(&key(5)).unwrap().next, Some(key(1)));
+        assert_eq!(Arc::strong_count(&source), 1);
+        assert!(stream.tickets.is_empty());
+    }
+
+    #[test]
+    fn replacing_a_definition_discards_its_prepared_pixels() {
+        let source = Arc::new(Decoder(1));
+        let replacement = Arc::new(Decoder(77));
+        let mut stream = Stream::default();
+        let manager = MemoryManager::new(256 << 20);
+        let id = SymbolId {
+            movie_id: 1,
+            character_id: 0,
+        };
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        let scope = manager.player();
+        announce(&mut stream, 1, 0, &source, SIZE);
+        pool.install(|| scope.enter(|| assert!(stream.schedule(id))));
+        let (tx, rx) = std::sync::mpsc::channel();
+        pool.spawn_fifo(move || tx.send(()).unwrap());
+        rx.recv().unwrap();
+        assert!(stream.tickets[0].result.get().is_some());
+        scope.enter(|| {
+            announce(&mut stream, 1, 0, &replacement, SIZE);
+            assert!(stream.tickets.is_empty());
+            assert_eq!(manager.snapshot().active_bytes, 0);
+            let mut calls = 0;
+            next(&mut stream, &[replacement], 0, &mut calls);
+            assert_eq!(calls, 1);
+        });
+    }
+
+    #[test]
+    fn an_early_skip_or_wrap_does_not_become_a_permanent_hole() {
+        let owner = Arc::new(Decoder(3));
+        let key = |character_id| SymbolId {
+            movie_id: 1,
+            character_id,
+        };
+        for (first, second, next) in [(8, 6, 5), (1, 8, 7), (7, 1, 2), (3, 5, 6)] {
+            let mut stream = Stream::default();
+            for n in 1..=8 {
+                announce(&mut stream, 1, n, &owner, SIZE);
+            }
+            stream.seed_run(Some(key(first)), key(second), SIZE);
+            assert_eq!(
+                stream.frames.peek(&key(second)).unwrap().next,
+                Some(key(next))
+            );
+        }
+    }
+
+    #[test]
+    fn a_real_wrap_corrects_the_entire_tentative_run_on_the_second_frame() {
+        let manager = MemoryManager::new(1 << 20); // Observe order without admitting work.
+        let sources: Vec<_> = (0..=13).map(|i| Arc::new(Decoder(i))).collect();
+        let key = |character_id| SymbolId {
+            movie_id: 1,
+            character_id,
+        };
+        manager.player().enter(|| {
+            for (first, second, descending) in
+                [(1, 13, true), (1, 12, true), (13, 1, false), (13, 2, false)]
+            {
+                let mut stream = Stream::default();
+                for id in 1..=13 {
+                    announce(&mut stream, 1, id, &sources[usize::from(id)], SIZE);
+                }
+                for id in [first, second] {
+                    stream.begin_frame();
+                    next(&mut stream, &sources, id, &mut 0);
+                }
+                for id in 1..=13 {
+                    let expected = if descending {
+                        (id + 11) % 13 + 1
+                    } else {
+                        id % 13 + 1
+                    };
+                    assert_eq!(
+                        stream.frames.peek(&key(id)).unwrap().next,
+                        Some(key(expected)),
+                        "wrong successor for {id} after {first} -> {second}"
+                    );
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn an_unconfirmed_jump_is_repaired_by_a_dense_sequence() {
+        let owner = Arc::new(Decoder(3));
+        let key = |character_id| SymbolId {
+            movie_id: 1,
+            character_id,
+        };
+        let mut stream = Stream::default();
+        for n in 1..=8 {
+            announce(&mut stream, 1, n, &owner, SIZE);
+        }
+        stream.frames.peek_mut(&key(8)).unwrap().observe(key(6));
+        stream.seed_run(Some(key(6)), key(5), SIZE);
+        assert_eq!(stream.frames.peek(&key(8)).unwrap().next, Some(key(7)));
+    }
+
+    #[test]
+    fn known_followers_start_before_the_current_synchronous_decode() {
+        let manager = MemoryManager::new(512 << 20);
+        let sources: Vec<_> = (0..7).map(|i| Arc::new(Decoder(i))).collect();
+        let mut stream = Stream::default();
+        manager.player().enter(|| {
+            for id in 1..=6 {
+                announce(&mut stream, 1, id, &sources[usize::from(id)], SIZE);
+            }
+            next(&mut stream, &sources, 6, &mut 0);
+            let src = FrameSource {
+                id: SymbolId {
+                    movie_id: 1,
+                    character_id: 5,
+                },
+                decoder: Arc::<Decoder>::downgrade(&sources[5]),
+            };
+            let result = stream.decode(src, SIZE, || {
+                let ledger = manager.snapshot();
+                assert!(
+                    ledger.active_bytes + ledger.reserved_bytes > 0,
+                    "no work in flight"
+                );
+                sources[5].decode_frame()
+            });
+            assert_eq!(result.unwrap().data()[0], 5);
+        });
+    }
+
+    #[test]
+    fn only_a_long_run_entered_at_its_edge_can_start_with_one_observation() {
+        let manager = MemoryManager::new(512 << 20);
+        let sources: Vec<_> = (0..9).map(|i| Arc::new(Decoder(i))).collect();
+        manager.player().enter(|| {
+            for (length, first, expected) in
+                [(5, 5, None), (8, 4, None), (8, 8, Some(7)), (8, 1, Some(2))]
+            {
+                let mut stream = Stream::default();
+                for id in 1..=length {
+                    announce(&mut stream, 1, id, &sources[usize::from(id)], SIZE);
+                }
+                assert!(stream.tickets.is_empty());
+                next(&mut stream, &sources, first, &mut 0);
+                assert_eq!(stream.tickets.first().map(|t| t.id.character_id), expected);
+            }
+        });
     }
 
     #[test]

@@ -76,6 +76,15 @@ pub trait RenderBackend: Any {
     }
 
     fn set_movie_pipeline_history(&mut self, _data: &[u8], _header: &swf::HeaderExt) {}
+    /// Announce immutable JPEG frames without decoding or retaining the movie.
+    /// A renderer may use these weak references to predict sequential playback.
+    fn define_bitmap_frame(
+        &mut self,
+        _frame: crate::bitmap::FrameSource,
+        _size: crate::bitmap::BitmapSize,
+    ) {
+    }
+
     fn decode_bitmap_symbol(
         &mut self,
         source: crate::bitmap::EncodedBitmap<'_>,
