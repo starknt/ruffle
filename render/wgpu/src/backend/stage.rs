@@ -415,14 +415,14 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
             .device
             .pass_context(crate::gpu_resources::diagnostics::Context::Offscreen);
         let quality = offscreen_quality.unwrap_or(self.surface.quality());
-        let display = self
+        let stage_display = self
             .surface
             .display
             .as_ref()
             .filter(|_| offscreen_quality.is_none())
             .cloned();
         let profile_tile_targets =
-            display.is_none() && self.filtered_tiles.is_some() && ruffle_render::profile::enabled();
+            self.filtered_tiles.is_some() && ruffle_render::profile::enabled();
         // Keep all timer queries with their resolve commands. A cache entry
         // is a complete sequence of passes, including any nested debug groups.
         let split = self.descriptors.parallel_stage_encoding
@@ -442,6 +442,12 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
                 encoder.offscreen_cache_boundary()?;
             }
             let prepared = crate::render_snapshot::PreparedSnapshot::capture(&entry.commands)?;
+            // Filter tiles, group reuse and strip rendering are unsafe only
+            // for passes that can sample a derived texture. Capture includes
+            // nested blends, shared commands and both sides of alpha masks.
+            let display = stage_display
+                .as_ref()
+                .filter(|_| prepared.bindings.samples_display_target);
             // Only stage caches participate in redraw history and filtered tile reuse.
             let image =
                 (&*entry.handle.0 as &dyn Any).downcast_ref::<crate::bitmap_cache::CacheImage>();
@@ -462,7 +468,8 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
             } else {
                 None
             };
-            let target_was_unmaterialized = profile_tile_targets
+            let target_was_unmaterialized = display.is_none()
+                && profile_tile_targets
                 && cache.is_some_and(|cache| {
                     !cache.is_resident_on(self.descriptors.runtime.generation())
                 });
@@ -601,7 +608,7 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
             )?
             .with_origin([input.x, input.y])
             .with_stage_options(
-                display.clone(),
+                display.cloned(),
                 offscreen_quality.is_none() && self.surface.repeated_tiles,
             );
             let mut graph = crate::graph_encoder::GraphEncoder::from_prepared(

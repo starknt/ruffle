@@ -1669,6 +1669,8 @@ pub fn draw<'gc>(
         snapshot_allowed: false,
         snapshot_barriers: 0,
         snapshot_recording: false,
+        display_sampling: None,
+        has_display_target: false,
         renderer: context.renderer,
         commands: CommandList::new(),
         cache_draws: &mut cache_draws,

@@ -18,6 +18,11 @@ pub struct DisplayTarget {
     pub rasterized: bool,
 }
 
+/// Test class names (namespace, local name) and instance names (empty
+/// namespace, name) from the nearest parent out. Stop at the first rejection.
+/// A classifier that consults ancestors stays live even on a negative match.
+pub type DisplayParents<'a> = dyn Fn(&mut dyn FnMut(&str, &str) -> bool) -> bool + 'a;
+
 pub struct DisplayObjectInfo<'a> {
     pub package: &'a str,
     pub class: &'a str,
@@ -27,7 +32,7 @@ pub struct DisplayObjectInfo<'a> {
     pub is_bitmap: bool,
     pub current: u16,
     pub total: u16,
-    pub parents: &'a dyn Fn() -> Vec<String>,
+    pub all_parent_names: &'a DisplayParents<'a>,
 }
 pub type DisplayClassifier = fn(&DisplayObjectInfo<'_>) -> Option<DisplayTarget>;
 

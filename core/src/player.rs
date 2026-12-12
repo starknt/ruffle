@@ -2945,15 +2945,21 @@ impl Player {
             let stage = gc_root.stage;
 
             let mut cache_draws = vec![];
-            this.snapshots.begin_frame();
+            let display_sampling = this.renderer.display_classifier().map(|classify| {
+                crate::context::DisplaySampling {
+                    classify,
+                    revision: this.renderer.display_sampling_revision(),
+                }
+            });
+            this.snapshots.begin_frame(display_sampling.is_some());
             let mut render_context = RenderContext {
                 render_epoch: this.render_epoch,
                 snapshots: Some(&mut this.snapshots),
-                // Stage3D draws below the independent 2D display list.
-                // Retained child pages can predate a host sampling change.
-                snapshot_allowed: this.renderer.display_classifier().is_none(),
+                snapshot_allowed: true,
                 snapshot_barriers: 0,
                 snapshot_recording: false,
+                display_sampling,
+                has_display_target: false,
                 renderer: this.renderer.deref_mut(),
                 commands: CommandList::new(),
                 cache_draws: &mut cache_draws,

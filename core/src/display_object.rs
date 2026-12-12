@@ -97,6 +97,26 @@ pub use video::Video;
 
 use self::loader_display::LoaderDisplayWeak;
 
+/// A host texture publication changes only rasters which sampled a target.
+/// Unclassified rasters must be inspected once when the host enables sampling.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum CachedSampling {
+    #[default]
+    Disabled,
+    Independent,
+    Target(u64),
+}
+
+impl CachedSampling {
+    fn invalidated(self, revision: Option<u64>) -> bool {
+        match self {
+            Self::Disabled => revision.is_some(),
+            Self::Independent => false,
+            Self::Target(old) => Some(old) != revision,
+        }
+    }
+}
+
 /// If a `DisplayObject` is marked `cacheAsBitmap` (via tag or AS),
 /// this struct keeps the information required to uphold that cache.
 /// A cached Display Object must have its bitmap invalidated when
@@ -115,7 +135,7 @@ use self::loader_display::LoaderDisplayWeak;
 ///
 #[derive(Debug, Default)]
 pub struct BitmapCache {
-    display_sampling_revision: u64,
+    sampling: CachedSampling,
     /// The `Matrix.a` value that was last used with this cache
     matrix_a: f32,
     /// The `Matrix.b` value that was last used with this cache
@@ -341,6 +361,17 @@ impl BitmapCache {
 mod bitmap_cache_tests {
     use super::*;
     use crate::bitmap::symbol_pixels::tests::renderer;
+
+    #[test]
+    fn a_sampling_revision_only_invalidates_rasters_with_a_target() {
+        assert!(!CachedSampling::Disabled.invalidated(None));
+        assert!(CachedSampling::Disabled.invalidated(Some(0)));
+        assert!(!CachedSampling::Independent.invalidated(Some(42)));
+        assert!(!CachedSampling::Independent.invalidated(None));
+        assert!(!CachedSampling::Target(42).invalidated(Some(42)));
+        assert!(CachedSampling::Target(42).invalidated(Some(43)));
+        assert!(CachedSampling::Target(42).invalidated(None));
+    }
 
     #[test]
     fn same_value_place_modify_preserves_the_parent_raster_and_changed_inputs_invalidate_it() {
@@ -2070,12 +2101,12 @@ fn render_snapshot<'gc>(
 
 fn classify_display<'gc>(
     this: DisplayObject<'gc>,
-    context: &RenderContext<'_, 'gc>,
+    context: &mut RenderContext<'_, 'gc>,
 ) -> Option<std::sync::Arc<ruffle_render::transform::DisplayTarget>> {
-    if !context.use_bitmap_cache || context.commands.drawing_mask() {
+    let classify = context.display_sampling?.classify;
+    if context.commands.drawing_mask() {
         return None;
     }
-    let classify = context.renderer.display_classifier()?;
     let bitmap = this.as_bitmap();
     let clip = this.as_movie_clip();
     if bitmap.is_none() && clip.is_none() {
@@ -2092,29 +2123,37 @@ fn classify_display<'gc>(
         .translation_unit()
         .map(|unit| unit.movie())
         .unwrap_or_else(|| this.movie());
-    let parents = || {
-        let mut names = Vec::new();
+    let consulted_parents = Cell::new(false);
+    let all_parent_names = |visit: &mut dyn FnMut(&str, &str) -> bool| {
+        consulted_parents.set(true);
         let mut parent = this.parent();
         for _ in 0..32 {
             let Some(p) = parent else {
                 break;
             };
             if let Some(object) = p.object2() {
-                names.push(
-                    object
-                        .instance_of_class_name(context.gc())
-                        .to_utf8_lossy()
-                        .into_owned(),
-                );
+                // Keep names borrowed. Formatting a qualified name here used
+                // to allocate a new AVM string for every ancestor of every icon.
+                let class = object.instance_class().name();
+                let uri = class.namespace().as_uri_opt();
+                let package = uri.as_ref().map(|s| s.to_utf8_lossy());
+                if !visit(
+                    package.as_deref().unwrap_or(""),
+                    &class.local_name().to_utf8_lossy(),
+                ) {
+                    return false;
+                }
             }
-            if let Some(name) = p.name() {
-                names.push(name.to_utf8_lossy().into_owned());
+            if let Some(name) = p.name()
+                && !visit("", &name.to_utf8_lossy())
+            {
+                return false;
             }
             parent = p.parent();
         }
-        names
+        true
     };
-    let mut target = classify(&ruffle_render::transform::DisplayObjectInfo {
+    let classified = classify(&ruffle_render::transform::DisplayObjectInfo {
         package: &ns.to_utf8_lossy(),
         class: &local.to_utf8_lossy(),
         movie_url: if movie.is_from_bytes() {
@@ -2127,8 +2166,15 @@ fn classify_display<'gc>(
         is_bitmap: bitmap.is_some(),
         current: clip.map_or(1, |c| c.current_frame()),
         total: clip.map_or(1, |c| c.header_frames()),
-        parents: &parents,
-    })?;
+        all_parent_names: &all_parent_names,
+    });
+    // A rejected card may later move under a body wrapper (or vice versa).
+    // Both ancestry-dependent decisions and actual targets stay live while
+    // sibling slots can reuse their ordinary display commands.
+    if consulted_parents.get() || classified.is_some() {
+        context.snapshot_barriers += 1;
+    }
+    let mut target = classified?;
     let player = if bitmap.is_some() {
         // Some loaders replace the single Bitmap each tick. Its parent is
         // the playback instance. Sibling Bitmaps can run independently.
@@ -2197,6 +2243,7 @@ fn render_base_inner<'gc>(
         None
     };
     let rasterize = target.as_ref().is_some_and(|t| t.rasterized);
+    context.has_display_target |= target.is_some();
     if options.apply_transform {
         let mut transform = this.base().transform(options.apply_matrix);
         if !rasterize {
@@ -2250,11 +2297,12 @@ fn render_base_inner<'gc>(
             Some(&mut local_cache)
         };
         if let Some(cache) = cache {
-            let revision = context.renderer.display_sampling_revision();
-            if revision != cache.display_sampling_revision {
+            if cache
+                .sampling
+                .invalidated(context.display_sampling.map(|s| s.revision))
+            {
                 cache.clear();
                 cache.make_dirty();
-                cache.display_sampling_revision = revision;
             }
             let width = bounds.width().to_pixels().ceil().max(0.0);
             let height = bounds.height().to_pixels().ceil().max(0.0);
@@ -2352,6 +2400,7 @@ fn render_base_inner<'gc>(
         let offset_y = cache_info.bounds.y_min - cache_info.base_transform.matrix.ty
             + Twips::from_pixels_i32(cache_info.draw_offset.y);
 
+        let mut sampled = target.is_some();
         if cache_info.dirty {
             ruffle_render::profile::work(|w| w.cache_redraws += 1);
             let mut transform_stack = TransformStack::new();
@@ -2372,6 +2421,8 @@ fn render_base_inner<'gc>(
                 snapshot_allowed: false,
                 snapshot_barriers: 0,
                 snapshot_recording: false,
+                display_sampling: context.display_sampling,
+                has_display_target: false,
                 renderer: context.renderer,
                 commands: CommandList::new(),
                 cache_draws: context.cache_draws,
@@ -2384,6 +2435,7 @@ fn render_base_inner<'gc>(
                 stage: context.stage,
             };
             this.render_self(&mut offscreen_context);
+            sampled |= offscreen_context.has_display_target;
             if rasterize {
                 if let Some(key) = offscreen_context
                     .renderer
@@ -2409,6 +2461,16 @@ fn render_base_inner<'gc>(
         if context.use_bitmap_cache
             && let Some(cache) = &mut *this.base().bitmap_cache_mut()
         {
+            if cache_info.dirty && !rasterize {
+                cache.sampling = match context.display_sampling {
+                    None => CachedSampling::Disabled,
+                    Some(s) if sampled => CachedSampling::Target(s.revision),
+                    Some(_) => CachedSampling::Independent,
+                };
+            }
+            // A clean child can be painted into a newly recorded parent.
+            // Preserve its dependency even when no child draw was traversed.
+            context.has_display_target |= matches!(cache.sampling, CachedSampling::Target(_));
             cache.finish_frame(context.renderer);
         }
 

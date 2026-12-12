@@ -620,6 +620,14 @@ impl Default for ActionQueue<'_> {
     }
 }
 
+/// Sample the host's display policy once per extraction. An asynchronous
+/// completion during the walk must still invalidate the next extraction.
+#[derive(Clone, Copy)]
+pub struct DisplaySampling {
+    pub classify: ruffle_render::transform::DisplayClassifier,
+    pub revision: u64,
+}
+
 /// Shared data used during rendering.
 /// `Player` creates this when it renders a frame and passes it down to display objects.
 ///
@@ -633,6 +641,9 @@ pub struct RenderContext<'a, 'gc> {
     /// contribute barriers even when the leaf cannot own a snapshot itself.
     pub snapshot_recording: bool,
     pub snapshot_barriers: u64,
+    pub display_sampling: Option<DisplaySampling>,
+    /// Includes nested cache hits. Each offscreen pass starts a fresh scope.
+    pub has_display_target: bool,
     /// The renderer, used by the display objects to register themselves.
     pub renderer: &'a mut dyn RenderBackend,
 

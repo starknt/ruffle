@@ -795,13 +795,12 @@ impl WgpuCommandHandler<'_, '_> {
             };
             let blend_type = BlendType::from(blend_mode);
             let clear_color = blend_type.default_color();
-            let simple = self.surface.display.is_none()
-                && self
-                    .descriptors
-                    .direct_bitmap_blends
-                    .unwrap_or(self.surface.repeated_tiles)
+            let simple = self
+                .descriptors
+                .direct_bitmap_blends
+                .unwrap_or(self.surface.repeated_tiles)
                 && matches!(blend_type, BlendType::Trivial(_));
-            let commands = if simple {
+            let commands = if simple && self.surface.display.is_none() {
                 commands.remove_redundant_add_layers(region)
             } else {
                 commands
@@ -853,8 +852,7 @@ impl WgpuCommandHandler<'_, '_> {
                     .find(|(candidate, _)| candidate == key)
                     .map(|(_, texture)| texture.clone())
             });
-            let raster_key = if self.surface.display.is_none()
-                && direct.is_none()
+            let raster_key = if direct.is_none()
                 && reused.is_none()
                 && !matches!(blend_type, BlendType::Shader(_))
             {
@@ -1039,7 +1037,9 @@ impl WgpuCommandHandler<'_, '_> {
         };
         let mut matrix = transform.matrix;
         pixel_snapping.apply(&mut matrix);
-        if matrix.a != 1.0
+        // The direct path bypasses render_bitmap and therefore the enhancer.
+        if transform.display_target.is_some()
+            || matrix.a != 1.0
             || matrix.d != 1.0
             || matrix.b != 0.0
             || matrix.c != 0.0

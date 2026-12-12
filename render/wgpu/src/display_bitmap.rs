@@ -126,7 +126,7 @@ impl DisplaySample {
         Ok(Self {
             texture: Arc::new(crate::Texture {
                 _allocation: ruffle_render::profile::GpuBitmap::new(
-                    u64::from(texture.width()) * u64::from(texture.height()) * 4,
+                    texture.lease().retained_storage_bytes(),
                 ),
                 texture,
                 view: view.into(),

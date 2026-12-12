@@ -443,6 +443,7 @@ pub struct PreparedSnapshot {
 /// The endpoint pins the exact local handles until the picture is used or replaced.
 pub(crate) struct SnapshotBindings {
     pub(crate) reads_stage3d: bool,
+    pub(crate) samples_display_target: bool,
     resources: Vec<(ResourceVersion, Handle)>,
     resource_indices: HashMap<ResourceVersion, usize>,
 }
@@ -462,6 +463,7 @@ struct FrozenPage {
 struct Capture {
     device: Option<u64>,
     reads_stage3d: bool,
+    samples_display_target: bool,
     known: HashMap<ResourceVersion, usize>,
     resources: Vec<(ResourceVersion, Handle)>,
     recipes: Vec<ResourceRecipe>,
@@ -616,17 +618,23 @@ impl Capture {
                     smoothing,
                     pixel_snapping,
                     region,
-                } => SnapshotCommand::Bitmap {
-                    resource: self.resource(Handle::Bitmap(bitmap.clone()))?,
-                    transform: transform.clone(),
-                    smoothing: *smoothing,
-                    pixel_snapping: *pixel_snapping,
-                    region: *region,
-                },
-                Command::RenderShape { shape, transform } => SnapshotCommand::Shape {
-                    resource: self.resource(Handle::Shape(shape.clone()))?,
-                    transform: transform.clone(),
-                },
+                } => {
+                    self.samples_display_target |= transform.display_target.is_some();
+                    SnapshotCommand::Bitmap {
+                        resource: self.resource(Handle::Bitmap(bitmap.clone()))?,
+                        transform: transform.clone(),
+                        smoothing: *smoothing,
+                        pixel_snapping: *pixel_snapping,
+                        region: *region,
+                    }
+                }
+                Command::RenderShape { shape, transform } => {
+                    self.samples_display_target |= transform.display_target.is_some();
+                    SnapshotCommand::Shape {
+                        resource: self.resource(Handle::Shape(shape.clone()))?,
+                        transform: transform.clone(),
+                    }
+                }
                 Command::RenderStage3D { bitmap, transform } => {
                     self.reads_stage3d = true;
                     SnapshotCommand::Stage3D {
@@ -925,6 +933,7 @@ impl PreparedSnapshot {
         let mut capture = Capture {
             device,
             reads_stage3d: false,
+            samples_display_target: false,
             known: HashMap::with_capacity_and_hasher(capacity, Default::default()),
             resources: Vec::with_capacity(capacity),
             recipes: Vec::with_capacity(capacity),
@@ -937,6 +946,7 @@ impl PreparedSnapshot {
             },
             bindings: SnapshotBindings {
                 reads_stage3d: capture.reads_stage3d,
+                samples_display_target: capture.samples_display_target,
                 resource_indices: capture.known,
                 resources: capture.resources,
             },

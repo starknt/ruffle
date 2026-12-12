@@ -54,7 +54,8 @@ impl From<Matrix> for Placement {
 struct DrawTransform(Placement, [i16; 8]);
 impl DrawTransform {
     fn capture(t: &Transform) -> Option<Self> {
-        if t.perspective_projection.is_some() || t.tz != 0.0 {
+        // A derived display texture can change without a new source version.
+        if t.display_target.is_some() || t.perspective_projection.is_some() || t.tz != 0.0 {
             return None;
         }
         let c = t.color_transform;

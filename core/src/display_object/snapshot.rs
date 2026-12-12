@@ -221,6 +221,7 @@ struct Record {
 const ENTRY_OVERHEAD: usize = std::mem::size_of::<Node>() + 2 * std::mem::size_of::<Record>() + 256;
 
 pub struct Cache {
+    classifying: bool,
     empty: std::cell::OnceCell<Rc<CommandList>>,
     records: Vec<Record>,
     next_record: usize,
@@ -241,6 +242,7 @@ impl Default for Cache {
 impl Cache {
     fn new(limit: usize) -> Self {
         Self {
+            classifying: false,
             empty: Default::default(),
             records: Vec::new(),
             next_record: 0,
@@ -259,7 +261,19 @@ impl Cache {
         self.clock = self.clock.wrapping_add(1);
         node.used.set(self.clock);
     }
-    pub fn begin_frame(&mut self) -> usize {
+    pub fn begin_frame(&mut self, classifying: bool) -> usize {
+        if self.classifying != classifying {
+            // A page recorded with classification off can contain an
+            // unmarked portrait. Include child directories and mask bodies.
+            // Individual texture completions never change this policy.
+            self.classifying = classifying;
+            for record in &self.records {
+                if let Some(node) = record.node.upgrade() {
+                    node.entry.borrow_mut().take();
+                }
+            }
+            self.prune();
+        }
         // Scan a fixed amount on a stable stage. With churn, service the
         // registry faster than new records arrive. Pinned blocks stay charged.
         let new = std::mem::take(&mut self.admissions);
@@ -435,14 +449,30 @@ mod tests {
                 node
             })
             .collect();
-        cache.begin_frame();
-        assert!(cache.begin_frame() <= 8, "scanned every stable stage block");
+        cache.begin_frame(false);
+        assert!(
+            cache.begin_frame(false) <= 8,
+            "scanned every stable stage block"
+        );
         drop(owners);
         for _ in 0..128 {
-            cache.begin_frame();
+            cache.begin_frame(false);
         }
         assert!(cache.records.is_empty());
         assert_eq!(cache.used_bytes.get(), 0);
+    }
+
+    #[test]
+    fn changing_display_policy_reclassifies_pages_but_a_steady_policy_reuses_them() {
+        let mut cache = Cache::default();
+        let owner = cache.new_node().unwrap();
+        for classifying in [true, false, true] {
+            assert!(cache.insert(&owner, entry()));
+            cache.begin_frame(!classifying);
+            assert!(owner.entry.borrow().is_some());
+            cache.begin_frame(classifying);
+            assert!(owner.entry.borrow().is_none());
+        }
     }
 
     #[test]
