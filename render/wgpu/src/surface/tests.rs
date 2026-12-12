@@ -7018,6 +7018,238 @@ fn bitmap_cache_retention_is_reclaimable_without_invalidating_recorded_commands(
 }
 
 #[test]
+#[ignore = "requires a Vulkan adapter with 8x RGBA8 MSAA"]
+fn large_msaa_cache_retires_only_cold_leases_before_an_effect_burst() {
+    use crate::resource_scheduler::ReclaimClass;
+    let descriptors = gpu_with_watermark(Some(1024 * 1024));
+    let target = TextureTarget::new(&descriptors.device, (320, 200)).unwrap();
+    let mut renderer = WgpuRenderBackend::with_options(descriptors.clone(), target, false).unwrap();
+    renderer.set_quality(StageQuality::High8x8).unwrap();
+    let lease = |renderer: &mut WgpuRenderBackend<TextureTarget>| {
+        let bitmap = renderer
+            .create_bitmap_cache(32.try_into().unwrap(), 32.try_into().unwrap())
+            .unwrap();
+        renderer.retain_bitmap_cache(&bitmap).unwrap()
+    };
+    let cold = lease(&mut renderer);
+    let hot = lease(&mut renderer);
+    let advance = |renderer: &mut WgpuRenderBackend<TextureTarget>| {
+        assert!(hot.bitmap().is_some(), "visible image was discarded");
+        renderer
+            .submit_frame(Color::BLACK, CommandList::new(), vec![])
+            .unwrap();
+    };
+    for _ in 0..6 {
+        advance(&mut renderer);
+    }
+    let recorded = cold
+        .bitmap()
+        .expect("ample room should preserve cold images");
+    let weak = Arc::downgrade(&recorded.handle.0);
+    // Simulate pressure without actually allocating the unrelated textures.
+    let other = descriptors
+        .runtime
+        .scheduler()
+        .admit_optional(
+            ReclaimClass::Cache,
+            descriptors.runtime.config().cache_limit * 3 / 4,
+        )
+        .unwrap();
+    for _ in 0..6 {
+        advance(&mut renderer);
+    }
+    assert!(
+        cold.bitmap().is_none(),
+        "stale cache still retained under pressure"
+    );
+    assert!(hot.bitmap().is_some());
+    assert!(weak.upgrade().is_some(), "recorded handle was invalidated");
+    drop(recorded);
+    assert!(weak.upgrade().is_none());
+    drop(other);
+}
+
+fn overlapping_effect_cache(
+    renderer: &mut WgpuRenderBackend<TextureTarget>,
+    width: u32,
+    height: u32,
+    filtered: bool,
+) -> ruffle_render::backend::BitmapCacheEntry {
+    let (w, h) = (width as f32, height as f32);
+    let mut commands = CommandList::new();
+    rect(
+        &mut commands,
+        0.25,
+        0.25,
+        w - 1.0,
+        h - 1.0,
+        Color::from_rgb(0x317ebb, 215),
+    );
+    let mut layer = CommandList::new();
+    rect(
+        &mut layer,
+        1.5,
+        0.25,
+        w - 3.0,
+        h - 0.75,
+        Color::from_rgb(0xe247a8, 193),
+    );
+    if filtered {
+        let mut content = CommandList::new();
+        rect(
+            &mut content,
+            10.5,
+            12.25,
+            w - 18.5,
+            h - 18.5,
+            Color::from_rgb(0x11bc7f, 174),
+        );
+        let mut mask = CommandList::new();
+        rect(
+            &mut mask,
+            26.75,
+            14.75,
+            w - 42.5,
+            h - 29.5,
+            Color::from_rgb(0xffffff, 131),
+        );
+        layer.render_alpha_mask(content, mask);
+        layer.push_mask();
+        rect(&mut layer, 29.75, 7.25, w - 65.0, h - 17.5, Color::WHITE);
+        layer.activate_mask();
+        rect(
+            &mut layer,
+            6.75,
+            13.25,
+            w - 62.0,
+            h - 39.5,
+            Color::from_rgb(0xf1bb91, 124),
+        );
+        layer.deactivate_mask();
+        rect(&mut layer, 29.75, 7.25, w - 65.0, h - 17.5, Color::WHITE);
+        layer.pop_mask();
+    }
+    commands.blend(layer, RenderBlendMode::Builtin(BlendMode::Multiply));
+    let filters = if filtered {
+        vec![ruffle_render::filters::Filter::BlurFilter(
+            swf::BlurFilter {
+                blur_x: swf::Fixed16::from_f32(5.25),
+                blur_y: swf::Fixed16::from_f32(3.75),
+                flags: swf::BlurFilterFlags::from_passes(2),
+            },
+        )]
+    } else {
+        vec![]
+    };
+    ruffle_render::backend::BitmapCacheEntry {
+        handle: renderer
+            .create_bitmap_cache(width.try_into().unwrap(), height.try_into().unwrap())
+            .unwrap(),
+        commands,
+        clear: Color::TRANSPARENT,
+        filters,
+    }
+}
+
+#[test]
+#[ignore = "requires a Vulkan adapter with 8x RGBA8 MSAA"]
+fn large_msaa_cache_preserves_masked_and_filtered_pixels() {
+    use ruffle_render::bitmap::{PixelRegion, PixelSnapping};
+    let (width, height) = (513, 321);
+    for filtered in [false, true] {
+        let render = |watermark| {
+            let descriptors = gpu_with_watermark(watermark);
+            let target = TextureTarget::new(&descriptors.device, (width, height)).unwrap();
+            let mut renderer = WgpuRenderBackend::with_options(descriptors, target, false).unwrap();
+            renderer.set_quality(StageQuality::High8x8).unwrap();
+            let entry = overlapping_effect_cache(&mut renderer, width, height, filtered);
+            let mut stage = CommandList::new();
+            stage.render_bitmap(
+                entry.handle.clone(),
+                Default::default(),
+                false,
+                PixelSnapping::Never,
+                PixelRegion::for_whole_size(width, height),
+            );
+            let metrics = ruffle_render::profile::RenderMetrics::default();
+            let _scope = ruffle_render::profile::enter(Some(&metrics));
+            renderer
+                .submit_frame(Color::TRANSPARENT, stage, vec![entry])
+                .unwrap();
+            let pixels = renderer.capture_frame().unwrap().unwrap().into_raw();
+            (pixels, metrics.snapshot().work)
+        };
+        let (reference, whole) = render(None);
+        let (actual, bounded) = render(Some(1024 * 1024));
+        assert!(reference.iter().any(|v| *v != 0));
+        assert_eq!(actual.len(), reference.len());
+        assert_eq!(
+            actual.iter().zip(&reference).position(|(a, b)| a != b),
+            None,
+            "filtered={filtered}"
+        );
+        assert_eq!(whole.cache_msaa_strips, 0);
+        assert_eq!(bounded.cache_striped_redraws, 1);
+        assert!(bounded.cache_msaa_strips > 1);
+        assert_eq!(bounded.filter_passes, whole.filter_passes);
+    }
+}
+
+#[test]
+#[ignore = "requires a Vulkan adapter with 8x RGBA8 MSAA and 8192px textures"]
+fn large_msaa_cache_bounds_nested_combat_attachments() {
+    let descriptors = gpu();
+    let target = TextureTarget::new(&descriptors.device, (1, 1)).unwrap();
+    let mut renderer = WgpuRenderBackend::with_options(descriptors.clone(), target, false).unwrap();
+    renderer.set_quality(StageQuality::High8x8).unwrap();
+    // One 5395x3438 attachment alone costs 566 MiB. A full-size blend needs two.
+    let cache = overlapping_effect_cache(&mut renderer, 5395, 3438, false);
+    let metrics = ruffle_render::profile::RenderMetrics::default();
+    let _scope = ruffle_render::profile::enter(Some(&metrics));
+    renderer
+        .submit_frame(Color::TRANSPARENT, CommandList::new(), vec![cache])
+        .unwrap();
+    renderer.capture_frame().unwrap().unwrap();
+    let stats = descriptors.runtime.stats();
+    let work = metrics.snapshot().work;
+    assert_eq!(work.cache_striped_redraws, 1);
+    assert!(work.cache_msaa_strips > 1 && work.blend_passes > 1);
+    assert_eq!((stats.creation_retries, stats.budget_rejections), (0, 0));
+    eprintln!("nested combat cache peak: {} bytes", stats.peak_bytes);
+    assert!(stats.peak_bytes < 512 * 1024 * 1024);
+}
+
+#[test]
+#[ignore = "requires a Vulkan adapter with 8x RGBA8 MSAA"]
+fn large_msaa_cache_keeps_direct_rasters_in_one_pass() {
+    let descriptors = gpu_with_watermark(Some(1024 * 1024));
+    let target = TextureTarget::new(&descriptors.device, (1, 1)).unwrap();
+    let mut renderer = WgpuRenderBackend::with_options(descriptors, target, false).unwrap();
+    renderer.set_quality(StageQuality::High8x8).unwrap();
+    let mut commands = CommandList::new();
+    rect(&mut commands, 0.25, 0.25, 512.5, 320.25, Color::WHITE);
+    let cache = ruffle_render::backend::BitmapCacheEntry {
+        handle: renderer
+            .create_bitmap_cache(513.try_into().unwrap(), 321.try_into().unwrap())
+            .unwrap(),
+        commands,
+        clear: Color::TRANSPARENT,
+        filters: vec![],
+    };
+    let metrics = ruffle_render::profile::RenderMetrics::default();
+    let _scope = ruffle_render::profile::enter(Some(&metrics));
+    renderer
+        .submit_frame(Color::TRANSPARENT, CommandList::new(), vec![cache])
+        .unwrap();
+    let work = metrics.snapshot().work;
+    assert_eq!(work.cache_full_redraws, 1);
+    assert_eq!(
+        work.cache_msaa_strips, 0,
+        "a direct raster fits in one attachment"
+    );
+}
+
+#[test]
 #[ignore = "requires a Vulkan adapter"]
 fn bitmap_cache_filtered_dirty_halo_matches_full_redraw_at_edges_and_with_msaa() {
     use ruffle_render::{

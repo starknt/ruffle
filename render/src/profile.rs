@@ -135,6 +135,12 @@ work_counters!(
     bitmap_stream_late,
     cache_partial_redraws,
     cache_full_redraws,
+    // Oversized cache rasters and the number of separately resolved strips.
+    cache_striped_redraws,
+    cache_msaa_strips,
+    // Proactively retired display leases. Recorded draws may still own the pixels.
+    cache_cold_retirements,
+    cache_cold_retired_bytes,
     place_same_matrix_notifications,
     place_same_color_notifications,
     place_same_parent_cache_dirties,

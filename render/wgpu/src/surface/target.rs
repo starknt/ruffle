@@ -377,6 +377,12 @@ impl CommandTarget {
         self.size.height
     }
 
+    /// All rows of this single-sample attachment have been written by copies.
+    pub(crate) fn mark_fully_copied(&self) {
+        debug_assert_eq!(self.sample_count, 1);
+        self.color_needs_clear.get_or_init(|| false);
+    }
+
     pub fn ensure_cleared(&self, encoder: &mut crate::gpu_resources::CommandEncoder) {
         if self.color_needs_clear.get().is_some() {
             return;

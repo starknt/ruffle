@@ -182,10 +182,27 @@ impl GraphEncoder {
         let graph = prepared.prepare(backend, bounds, samples, load)?;
         Ok(Self { graph, prepared })
     }
+
+    /// Reuse the validated mesh and bitmap bindings. Only replan the local
+    /// attachment bounds, without recapturing VM handles or preparing uploads.
+    pub(crate) fn commands_in(
+        &self,
+        bounds: RenderRect,
+        samples: u32,
+        load: Load,
+    ) -> Result<PlannedList, RenderFailure> {
+        let graph = PassGraph::compile(&self.prepared.snapshot, bounds, samples, load)?;
+        self.lower(&graph)
+    }
+
     /// Lower stable dependency scopes to the existing adjacent chunk builder.
     /// The builder retains ownership of stencil/ancestor-Layer raster semantics;
     /// no GC traversal or recapture occurs here.
     pub fn into_commands(self) -> Result<PlannedList, RenderFailure> {
+        self.lower(&self.graph)
+    }
+
+    fn lower(&self, graph: &PassGraph) -> Result<PlannedList, RenderFailure> {
         let mut targets = HashMap::<GraphResource, PlannedList>::default();
         let invalid = || {
             RenderFailure::new(
@@ -193,7 +210,7 @@ impl GraphEncoder {
                 "invalid graph target dependency",
             )
         };
-        for (index, pass) in self.graph.passes.iter().enumerate() {
+        for (index, pass) in graph.passes.iter().enumerate() {
             if pass
                 .dependencies
                 .iter()
@@ -242,7 +259,7 @@ impl GraphEncoder {
                 }),
                 PassKind::Blend(mode) => {
                     let input = pass
-                        .reads(&self.graph.versions)
+                        .reads(&graph.versions)
                         .iter()
                         .find(|r| {
                             r.resource != attachment.resource
@@ -257,13 +274,13 @@ impl GraphEncoder {
                                 swf::BlendMode::Alpha | swf::BlendMode::Erase
                             )
                         );
-                    transient_bytes = self.graph.texture_bytes(input.resource)?;
+                    transient_bytes = graph.texture_bytes(input.resource)?;
                     inputs = 1;
                     region = rect_region(pass.bounds);
                     PlannedOp::Blend(children, self.prepared.blend_mode(mode)?, pass.bounds)
                 }
                 PassKind::AlphaMask => {
-                    let mut input_resources = pass.reads(&self.graph.versions).iter().filter(|r| {
+                    let mut input_resources = pass.reads(&graph.versions).iter().filter(|r| {
                         r.resource != attachment.resource
                             && matches!(r.resource, GraphResource::Temporary(_))
                     });
@@ -273,10 +290,9 @@ impl GraphEncoder {
                     let mask_commands = targets.remove(&mask).ok_or_else(invalid)?;
                     reads_layer = content_commands.samples_ancestor_layer()
                         || mask_commands.samples_ancestor_layer();
-                    transient_bytes = self
-                        .graph
+                    transient_bytes = graph
                         .texture_bytes(content)?
-                        .saturating_add(self.graph.texture_bytes(mask)?);
+                        .saturating_add(graph.texture_bytes(mask)?);
                     inputs = 2;
                     region = rect_region(pass.bounds);
                     PlannedOp::AlphaMask(content_commands, mask_commands, pass.bounds)

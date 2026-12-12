@@ -1217,6 +1217,7 @@ impl Context3D for WgpuContext3D {
 
     #[instrument(level = "debug", skip_all)]
     fn present(&mut self) {
+        self.current_pipeline.prune_expired_views();
         std::mem::swap(
             &mut self.back_buffer_raw_texture_handle,
             &mut self.front_buffer_raw_texture_handle,

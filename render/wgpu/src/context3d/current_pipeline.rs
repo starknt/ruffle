@@ -216,6 +216,10 @@ impl CurrentPipeline {
         }
     }
 
+    pub(super) fn prune_expired_views(&self) {
+        self.materials.prune_expired_views();
+    }
+
     pub fn has_unbound_required_textures(&self) -> bool {
         if let Some(shaders) = &self.shaders {
             for (i, sampler_config) in shaders.fragment_sampler_configs().iter().enumerate() {

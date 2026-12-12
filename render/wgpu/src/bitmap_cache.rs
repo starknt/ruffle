@@ -449,15 +449,31 @@ impl RetainedBitmaps {
         cache
     }
 
-    pub fn begin_frame(&self, repeated_tiles: bool) {
+    pub fn begin_frame(&self, repeated_tiles: bool, trim_cold: bool) {
         let mut state = self.state.lock();
-        state.stale_before = if repeated_tiles {
+        state.stale_before = if repeated_tiles || trim_cold {
             state.recent_frames[0]
         } else {
             0
         };
         state.recent_frames.rotate_left(1);
         state.recent_frames[3] = self.scheduler.tick();
+        if trim_cold {
+            // Do not require a new lease to make progress after a scene
+            // change. Limit destruction and keep it outside the index lock.
+            let mut removed = smallvec::SmallVec::<[RetainedImage; 8]>::new();
+            while removed.len() < 8
+                && let Some((_, image)) = state.take_cold_entry()
+            {
+                removed.push(image);
+            }
+            drop(state);
+            ruffle_render::profile::work(|w| {
+                w.cache_cold_retirements += removed.len() as u64;
+                w.cache_cold_retired_bytes +=
+                    removed.iter().map(|r| r._ticket.bytes()).sum::<u64>();
+            });
+        }
     }
 
     fn lease(
@@ -480,17 +496,26 @@ impl RetainedBitmaps {
         // Retire at most one cold lease per new lease instead of leaving their
         // native image destruction to the next GC sweep. Recorded draws own
         // their handles independently, and a returning display can redraw.
-        let cold = state
-            .entries
-            .peek_lru()
-            .is_some_and(|(_, image)| image.last_use < state.stale_before);
-        let removed = cold.then(|| state.entries.pop_lru());
+        let removed = state.take_cold_entry();
         drop(state);
-        drop(removed);
+        if let Some((_, image)) = removed {
+            ruffle_render::profile::work(|w| {
+                w.cache_cold_retirements += 1;
+                w.cache_cold_retired_bytes += image._ticket.bytes();
+            });
+        }
         Arc::new(IndexedLease {
             cache: self.clone(),
             id,
         })
+    }
+}
+impl RetainedState {
+    fn take_cold_entry(&mut self) -> Option<(u64, RetainedImage)> {
+        if self.entries.peek_lru()?.1.last_use >= self.stale_before {
+            return None;
+        }
+        self.entries.pop_lru()
     }
 }
 impl Reclaim for RetainedBitmaps {

@@ -916,6 +916,83 @@ fn encoder_retains_only_used_resources_with_interleaved_recordings() {
 
 #[test]
 #[ignore = "requires a Vulkan adapter"]
+fn material_cache_releases_expired_views_but_preserves_recorded_bindings() {
+    let device = device(1 << 20);
+    let cache = crate::material_cache::MaterialCache::new(device.runtime(), 128);
+    let layout = device
+        .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: None,
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            }],
+        })
+        .unwrap();
+    let texture = |kind| {
+        let image = device
+            .create_texture_with_kind(
+                &wgpu::TextureDescriptor {
+                    label: None,
+                    size: wgpu::Extent3d {
+                        width: 64,
+                        height: 64,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING
+                        | wgpu::TextureUsages::RENDER_ATTACHMENT,
+                    view_formats: &[],
+                },
+                kind,
+            )
+            .unwrap();
+        image.create_view(&Default::default()).unwrap()
+    };
+    let get = |view: &TextureView| {
+        cache
+            .get_or_create(
+                &device,
+                &wgpu::BindGroupDescriptor {
+                    label: None,
+                    layout: &layout,
+                    entries: &[wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(view),
+                    }],
+                },
+            )
+            .unwrap()
+    };
+    let bytes = 64 * 64 * 4;
+    let reusable = texture(ResourceKind::OffscreenTarget);
+    let hot = get(&reusable);
+    let recorded = get(&texture(ResourceKind::OffscreenTarget));
+    for _ in 0..8 {
+        drop(get(&texture(ResourceKind::OffscreenTarget)));
+        drop(get(&texture(ResourceKind::Texture)));
+        cache.prune_expired_views();
+        assert_eq!(get(&reusable), hot);
+        assert_eq!(device.runtime().stats().total_bytes, 2 * bytes);
+        assert_eq!(device.runtime().stats().cache_retained_bytes, bytes);
+    }
+    drop(recorded);
+    assert_eq!(device.runtime().stats().total_bytes, bytes);
+    drop((reusable, hot));
+    cache.prune_expired_views();
+    assert_eq!(device.runtime().stats().total_bytes, 0);
+}
+
+#[test]
+#[ignore = "requires a Vulkan adapter"]
 fn temporary_material_cache_respects_ranges_layouts_lru_and_reclamation() {
     let device = device(8192);
     let cache = crate::material_cache::MaterialCache::new(device.runtime(), 2);

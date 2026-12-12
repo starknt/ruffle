@@ -3,6 +3,8 @@ use super::*;
 use crate::buffer_pool::{AlwaysCompatible, PoolEntry};
 use crate::render_snapshot::{FramePacket, PacketDraw, PreparedSnapshot, SnapshotBindings};
 
+mod strips;
+
 type SavedStage = PoolEntry<
     (
         crate::gpu_resources::Texture,
@@ -392,7 +394,22 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
         self.surface.repeated_tiles =
             packet && self.descriptors.backend == wgpu::Backend::Vulkan && repeated_tiles;
         if let Some(bitmaps) = &self.retained_bitmaps {
-            bitmaps.begin_frame(self.surface.repeated_tiles);
+            let budget = self.descriptors.runtime.config();
+            let size = self.surface.size();
+            let samples = self.surface.sample_count();
+            let attachment =
+                u64::from(size.width) * u64::from(size.height) * 4 * u64::from(samples);
+            // A large MSAA stage and its child layers can overlap another
+            // submission. Reserve room by aging only unused display leases.
+            let trim = samples > 1
+                && attachment > budget.transient_watermark
+                && self
+                    .descriptors
+                    .runtime
+                    .scheduler()
+                    .bytes(crate::resource_scheduler::ReclaimClass::Cache)
+                    > budget.cache_limit / 2;
+            bitmaps.begin_frame(self.surface.repeated_tiles, trim);
         }
         if let Some(inputs) = self.descriptors.blend_inputs.get() {
             inputs.begin_frame();
@@ -611,6 +628,23 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
                 display.cloned(),
                 offscreen_quality.is_none() && self.surface.repeated_tiles,
             );
+            let strip_rows = if cache.is_some()
+                && !partial
+                && display.is_none()
+                && format == wgpu::TextureFormat::Rgba8Unorm
+                && texture
+                    .is_some_and(|t| t.texture.usage().contains(wgpu::TextureUsages::COPY_DST))
+            {
+                strips::rows(
+                    &prepared,
+                    &entry.handle,
+                    input,
+                    surface.sample_count(),
+                    self.descriptors.runtime.config(),
+                )?
+            } else {
+                None
+            };
             let mut graph = crate::graph_encoder::GraphEncoder::from_prepared(
                 self,
                 prepared,
@@ -618,6 +652,10 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
                 surface.sample_count(),
                 crate::pass_graph::Load::Clear(entry.clear),
             )?;
+            // Nested blends and alpha masks overlap two or more MSAA color targets.
+            // A direct raster only needs one. Keep its original projection, including
+            // the hardware interpolation used by fractionally scaled bitmaps.
+            let strip_rows = strip_rows.filter(|_| !graph.graph.direct_attachment());
             let filter_passes = if entry.filters.is_empty() {
                 None
             } else {
@@ -632,7 +670,6 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
                         .take_filter_chain(&entry.filters, input, format, max_groups)?,
                 )
             };
-            let commands = graph.into_commands()?;
             ruffle_render::profile::work(|w| {
                 w.offscreen_targets += 1;
                 w.offscreen_pixels += u64::from(input.width) * u64::from(input.height);
@@ -675,21 +712,32 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
             } else {
                 RenderTargetMode::FreshWithColor(color)
             };
-            let mut scope = self
-                .profiler
-                .scope("Draw to CAB", self.active_frame.command_encoder.record());
-            let mut target = surface.draw_commands(
-                mode,
-                &self.descriptors,
-                &self.meshes,
-                commands,
-                &mut self.active_frame.staging_belt,
-                &mut self.chunk_buffers,
-                &mut scope,
-                LayerRef::None,
-                &mut self.offscreen_texture_pool,
-            )?;
-            target.ensure_cleared(&mut scope);
+            let (mut target, mut scope) = if let Some(rows) = strip_rows {
+                let target =
+                    self.draw_cache_strips(&surface, graph, input, rows, mode, entry.clear)?;
+                let scope = self
+                    .profiler
+                    .scope("Finish CAB", self.active_frame.command_encoder.record());
+                (target, scope)
+            } else {
+                let commands = graph.into_commands()?;
+                let mut scope = self
+                    .profiler
+                    .scope("Draw to CAB", self.active_frame.command_encoder.record());
+                let target = surface.draw_commands(
+                    mode,
+                    &self.descriptors,
+                    &self.meshes,
+                    commands,
+                    &mut self.active_frame.staging_belt,
+                    &mut self.chunk_buffers,
+                    &mut scope,
+                    LayerRef::None,
+                    &mut self.offscreen_texture_pool,
+                )?;
+                target.ensure_cleared(&mut scope);
+                (target, scope)
+            };
             let mut filtered = false;
             if let Some(plan) = filter_passes
                 && let Some(result) = self.descriptors.filters.apply_chain(
@@ -917,6 +965,7 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
         ruffle_render::profile::pool(idle, peak, combined);
         self.texture_pool.end_frame();
         self.offscreen_texture_pool.end_frame();
+        self.descriptors.materials.prune_expired_views();
         self.active_frame.take_encoder(&self.descriptors)
     }
 

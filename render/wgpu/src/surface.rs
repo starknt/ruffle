@@ -61,6 +61,13 @@ impl Surface {
         self.origin = origin;
         self
     }
+
+    pub(crate) fn cache_strip(&self, offset: u32, height: u32) -> Self {
+        let mut strip = self.clone();
+        strip.origin[1] += offset;
+        strip.size.height = height;
+        strip
+    }
     pub fn new(
         descriptors: &Descriptors,
         quality: StageQuality,

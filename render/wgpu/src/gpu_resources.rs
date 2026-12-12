@@ -193,6 +193,17 @@ trait Indexed: Any + Send + Sync {
     fn layout(&self) -> Option<&history::Layout>;
     fn observation(&self) -> Option<&Arc<history::Observation>>;
 }
+
+/// A cached bind group owns the underlying wgpu view and its storage lease.
+/// Only the tracked wrapper can be passed back to the cache for another hit.
+pub(crate) struct ViewLifetime(Weak<dyn Indexed>);
+
+impl ViewLifetime {
+    pub(crate) fn is_live(&self) -> bool {
+        self.0.strong_count() != 0
+    }
+}
+
 #[derive(Default)]
 struct Metadata {
     profile: OnceLock<Arc<ObjectInfo>>,
@@ -779,6 +790,14 @@ impl Device {
     ) -> Result<ResourceLease, RenderFailure> {
         self.lookup_object(raw).map(|object| object.lease().clone())
     }
+    pub(crate) fn lookup_view(
+        &self,
+        view: &wgpu::TextureView,
+    ) -> Result<(ResourceId, ViewLifetime), RenderFailure> {
+        let object = self.lookup_object(view)?;
+        Ok((object.lease().id(), ViewLifetime(Arc::downgrade(&object))))
+    }
+
     fn lookup_object<T: Any + Eq + Hash>(
         &self,
         raw: &T,
