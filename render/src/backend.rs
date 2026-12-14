@@ -263,6 +263,10 @@ pub trait RenderBackend: Any {
         crate::profile::enabled()
     }
 
+    fn cached_bitmap_symbol(&self, _content: ruffle_memory::ContentId) -> Option<BitmapHandle> {
+        None
+    }
+
     fn cache_immutable_bitmap(&mut self, _bitmap: &BitmapHandle) -> bool {
         false
     }

@@ -41,6 +41,8 @@ work_counters!(
     mouse_pick_world_misses,
     bitmap_first_upload_bytes,
     bitmap_reupload_after_eviction_bytes,
+    bitmap_symbol_reuses,
+    bitmap_symbol_reuse_bytes,
     bitmap_cpu_update_bytes,
     bitmap_unknown_upload_bytes,
     stage3d_draw_requests,

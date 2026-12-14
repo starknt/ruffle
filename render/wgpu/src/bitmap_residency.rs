@@ -5,8 +5,10 @@ use crate::resource_scheduler::{
     CacheTicket, EvictionOrder, Reclaim, ReclaimClass, ResourceScheduler,
 };
 use lru::LruCache;
+use ruffle_memory::ContentId;
 use ruffle_render::{bitmap::BitmapSymbol, profile::BitmapResidencyStats};
 use std::{
+    collections::HashMap,
     num::NonZeroUsize,
     sync::{Arc, Mutex, Weak},
     time::{Duration, Instant},
@@ -55,6 +57,7 @@ struct Eviction<T> {
 struct State<T> {
     probation: LruCache<usize, Entry<T>>,
     protected: LruCache<usize, Entry<T>>,
+    by_content: HashMap<ContentId, usize>,
     protected_limit: u64,
     last_frame_at: Option<Instant>,
     frame: u64,
@@ -91,6 +94,7 @@ impl<T: Send + Sync + 'static> BitmapResidency<T> {
         let state = Arc::new(Mutex::new(State {
             probation: LruCache::unbounded(),
             protected: LruCache::unbounded(),
+            by_content: HashMap::new(),
             protected_limit: if policy == ResidencyPolicy::Segmented {
                 limit - limit.div_ceil(4)
             } else {
@@ -126,6 +130,19 @@ impl<T: Send + Sync + 'static> BitmapResidency<T> {
     #[cfg(test)]
     fn retain_symbol(&self, handle: &Arc<T>, bytes: u64, symbol: Option<&BitmapSymbol>) {
         self.retain_view(handle, bytes, symbol.map(|s| (s, None)));
+    }
+
+    pub fn lookup(&self, content: ContentId) -> Option<Arc<T>> {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let key = state.by_content.get(&content)?;
+        let entry = state
+            .probation
+            .peek(key)
+            .or_else(|| state.protected.peek(key))?;
+        Some(entry.handle.clone())
     }
 
     pub fn retain_view(&self, handle: &Arc<T>, bytes: u64, symbol: SymbolView<'_>) {
@@ -171,6 +188,9 @@ impl<T: Send + Sync + 'static> BitmapResidency<T> {
                     _ticket: ticket,
                     observed: symbol.map(|(s, _)| Box::new(*s)),
                 };
+                if let Some((observed, _)) = symbol {
+                    state.by_content.insert(observed.content, key);
+                }
                 if promote && state.can_protect(&entry) {
                     state.protect(key, entry);
                 } else {
@@ -206,6 +226,7 @@ impl<T: Send + Sync + 'static> BitmapResidency<T> {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.forget_content(symbol.content, handle);
         if let Some(mut entry) = state.protected.pop(&handle) {
             state.stats.protected_bytes -= entry.bytes;
             entry.observed = None;
@@ -231,6 +252,12 @@ impl<T: Send + Sync + 'static> BitmapResidency<T> {
 }
 
 impl<T> State<T> {
+    fn forget_content(&mut self, content: ContentId, handle: usize) {
+        if self.by_content.get(&content) == Some(&handle) {
+            self.by_content.remove(&content);
+        }
+    }
+
     fn can_protect(&self, entry: &Entry<T>) -> bool {
         self.protected_limit != 0 && entry.bytes <= self.protected_limit && entry.observed.is_some()
     }
@@ -332,6 +359,7 @@ impl<T> State<T> {
         self.stats.retained_entries -= 1;
         self.stats.evictions += 1;
         if let Some(symbol) = entry.observed.as_deref() {
+            self.forget_content(symbol.content, Arc::as_ptr(&entry.handle) as usize);
             self.evicted
                 .get_or_insert_with(|| LruCache::new(ENTRY_LIMIT))
                 .put(
@@ -490,6 +518,56 @@ mod tests {
             },
             content: ruffle_memory::ContentId([3; 32]),
         }
+    }
+
+    #[test]
+    fn content_lookup_is_local_and_does_not_pin_evicted_uploads() {
+        let cache = BitmapResidency::new(4);
+        let other = BitmapResidency::<Image>::new(4);
+        let original = symbol(1);
+        let handle = image();
+        let weak = Arc::downgrade(&handle);
+        cache.retain_symbol(&handle, 4, Some(&original));
+        assert!(Arc::ptr_eq(
+            &cache.lookup(original.content).unwrap(),
+            &handle
+        ));
+        assert!(other.lookup(original.content).is_none());
+        assert!(cache.lookup(ruffle_memory::ContentId([4; 32])).is_none());
+        assert_eq!(cache.stats().retained_bytes, 4);
+        drop(handle);
+        cache.retain(&image(), 4);
+        assert!(weak.upgrade().is_none());
+        assert!(cache.lookup(original.content).is_none());
+        cache.retain_symbol(&image(), 8, Some(&original));
+        assert!(cache.lookup(original.content).is_none());
+    }
+
+    #[test]
+    fn replacing_a_duplicate_and_invalidating_a_protected_view_are_independent() {
+        let cache = BitmapResidency::with_scheduler(
+            8,
+            ResourceScheduler::new(0, 8),
+            ResidencyPolicy::Segmented,
+        );
+        let first = image();
+        let second = image();
+        let original = symbol(1);
+        let mut reload = original;
+        reload.id.movie_id += 1;
+        cache.retain_symbol(&first, 4, Some(&original));
+        cache.retain_symbol(&second, 4, Some(&reload));
+        cache.begin_frame();
+        cache.retain_symbol(&second, 4, Some(&reload));
+        cache.retain(&image(), 4);
+        assert!(Arc::ptr_eq(
+            &cache.lookup(original.content).unwrap(),
+            &second
+        ));
+        cache.invalidate_observation(&reload, Arc::as_ptr(&second) as usize);
+        assert!(cache.lookup(original.content).is_none());
+        assert_eq!(cache.stats().protected_bytes, 0);
+        assert_eq!(cache.stats().retained_bytes, 8);
     }
 
     #[test]

@@ -1263,11 +1263,32 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
     }
 
     fn wants_bitmap_symbol_identity(&self) -> bool {
-        self.display_classifier().is_some()
+        self.bitmap_residency.is_some()
             || ruffle_render::profile::enabled()
-            || (self.bitmap_residency.is_some()
-                && self.descriptors.bitmap_residency_policy
-                    == crate::bitmap_residency::ResidencyPolicy::Segmented)
+            || self.display_classifier().is_some()
+    }
+
+    fn cached_bitmap_symbol(&self, content: ruffle_memory::ContentId) -> Option<BitmapHandle> {
+        if self
+            .display_enhancer
+            .as_ref()
+            .is_some_and(|enhancer| enhancer.enabled())
+        {
+            return None;
+        }
+        let recipe = self.bitmap_residency.as_ref()?.lookup(content)?;
+        if recipe.device_generation != self.descriptors.runtime.generation()
+            || recipe.usage != ruffle_render::backend::BitmapUsage::Symbol
+            || recipe.version() != 1
+        {
+            return None;
+        }
+        ruffle_render::profile::work(|work| {
+            work.bitmap_symbol_reuses += 1;
+            work.bitmap_symbol_reuse_bytes +=
+                u64::from(recipe.width) * u64::from(recipe.height) * 4;
+        });
+        Some(BitmapHandle(recipe))
     }
 
     fn cache_immutable_bitmap(&mut self, bitmap: &BitmapHandle) -> bool {

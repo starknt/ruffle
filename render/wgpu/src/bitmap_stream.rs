@@ -75,7 +75,17 @@ impl Stream {
     }
 
     pub fn accepts(&self, size: BitmapSize) -> bool {
-        self.enabled && (4 << 20 < Self::bytes(size)) && Self::bytes(size) <= MAX_BYTES
+        self.enabled && (2 << 20..=MAX_BYTES).contains(&Self::bytes(size))
+    }
+
+    fn valid(bitmap: &Bitmap<'_>, size: BitmapSize) -> bool {
+        matches!(bitmap.format(), BitmapFormat::Rgb | BitmapFormat::Rgba)
+            && bitmap.width() == size.width
+            && bitmap.height() == size.height
+            && bitmap.data().len()
+                == bitmap
+                    .format()
+                    .length_for_size(size.width as usize, size.height as usize)
     }
 
     pub fn define(&mut self, source: FrameSource, size: BitmapSize) {
@@ -223,14 +233,9 @@ impl Stream {
             w.bitmap_stream_hits += u64::from(prepared.is_some());
             w.bitmap_stream_late += u64::from(predicted && prepared.is_none());
         });
-        let valid = |bitmap: &Bitmap<'_>| {
-            bitmap.format() == BitmapFormat::Rgba
-                && bitmap.width() == size.width
-                && bitmap.height() == size.height
-        };
         if !known {
             let bitmap = fallback()?;
-            if valid(&bitmap) && self.accepts(size) {
+            if self.accepts(size) && Self::valid(&bitmap, size) {
                 self.define(source, size);
                 self.predict(id, size);
             }
@@ -245,7 +250,10 @@ impl Stream {
             return Ok(bitmap);
         }
         let result = fallback();
-        if !result.as_ref().is_ok_and(valid) {
+        if !result
+            .as_ref()
+            .is_ok_and(|bitmap| Self::valid(bitmap, size))
+        {
             self.frames.pop(&id);
             self.last.pop(&id.movie_id);
             self.tickets.retain(|t| t.id.movie_id != id.movie_id);
@@ -327,15 +335,12 @@ impl Stream {
             }
             if let Some(source) = decoder.upgrade()
                 && let Ok(bitmap) = scope.enter(|| source.decode_frame())
-                && bitmap.format() == BitmapFormat::Rgba
-                && bitmap.width() == size.width
-                && bitmap.height() == size.height
-                && bitmap.data().len() as u64 == bytes
+                && Self::valid(&bitmap, size)
                 && let Some(cell) = destination.upgrade()
             {
                 let _ = cell.set(Ready {
+                    _pixels: lease.commit(bitmap.data().len() as u64),
                     bitmap,
-                    _pixels: lease.commit(bytes),
                     _slot: slot,
                 });
             }
@@ -691,6 +696,63 @@ mod tests {
                 assert_eq!(stream.tickets.first().map(|t| t.id.character_id), expected);
             }
         });
+    }
+
+    #[test]
+    fn stage_sized_rgb_runs_prefetch_without_changing_the_format() {
+        const STAGE: BitmapSize = BitmapSize {
+            width: 960,
+            height: 560,
+        };
+        struct OpaqueFrame(u8);
+        impl FrameDecoder for OpaqueFrame {
+            fn decode_frame(&self) -> Result<Bitmap<'static>, Error> {
+                Ok(Bitmap::new(
+                    STAGE.width,
+                    STAGE.height,
+                    BitmapFormat::Rgb,
+                    vec![self.0; (STAGE.width * STAGE.height * 3) as usize],
+                ))
+            }
+        }
+        let manager = MemoryManager::new(128 << 20);
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        let mut stream = Stream::default();
+        let sources: Vec<_> = (0..8).map(|value| Arc::new(OpaqueFrame(value))).collect();
+        let source = |character_id| FrameSource {
+            id: SymbolId {
+                movie_id: 1,
+                character_id,
+            },
+            decoder: Arc::<OpaqueFrame>::downgrade(&sources[usize::from(character_id)]),
+        };
+        for character_id in 0..8 {
+            stream.define(source(character_id), STAGE);
+        }
+        assert!(stream.tickets.is_empty());
+        pool.install(|| {
+            manager.player().enter(|| {
+                stream
+                    .decode(source(0), STAGE, || sources[0].decode_frame())
+                    .unwrap();
+            });
+        });
+        let (sender, receiver) = std::sync::mpsc::channel();
+        pool.spawn_fifo(move || sender.send(()).unwrap());
+        receiver.recv().unwrap();
+        let result = pool.install(|| {
+            manager.player().enter(|| {
+                stream
+                    .decode(source(1), STAGE, || panic!("missing predicted frame"))
+                    .unwrap()
+            })
+        });
+        assert_eq!(result.format(), BitmapFormat::Rgb);
+        assert_eq!(result.data().len(), 960 * 560 * 3);
+        assert!(result.data().iter().all(|&channel| channel == 1));
     }
 
     #[test]

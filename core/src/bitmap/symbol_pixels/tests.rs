@@ -216,6 +216,7 @@ pub struct TestRenderer {
     pub(crate) compact_bitmaps: bool,
     managed: bool,
     fill_selector: Option<ruffle_render::backend::BitmapFillSelector>,
+    cached_content: Option<ruffle_memory::ContentId>,
     retained: Option<BitmapHandle>,
     registrations: usize,
     pub(crate) loader_uploads: Rc<std::cell::RefCell<Vec<ruffle_render::bitmap::LoaderRequest>>>,
@@ -311,6 +312,12 @@ impl RenderBackend for TestRenderer {
             pixels: std::cell::RefCell::new(bitmap.to_rgba().data().to_vec()),
         })))
     }
+    fn cached_bitmap_symbol(&self, content: ruffle_memory::ContentId) -> Option<BitmapHandle> {
+        self.retained
+            .clone()
+            .filter(|_| self.cached_content == Some(content))
+    }
+
     fn cache_immutable_bitmap(&mut self, bitmap: &BitmapHandle) -> bool {
         if self.managed {
             self.retained = Some(bitmap.clone());
@@ -564,6 +571,7 @@ pub(crate) fn renderer(managed: bool) -> TestRenderer {
         },
         managed,
         fill_selector: None,
+        cached_content: None,
         retained: None,
         registrations: 0,
         loader_uploads: Default::default(),
@@ -673,6 +681,38 @@ fn evicted_symbol_can_release_its_gpu_view_while_as3_pixels_remain_alive() {
     let rebuilt = pixels.view(&mut renderer).unwrap().unwrap();
     assert_eq!(rgba(&rebuilt), [12, 34, 56, 255]);
     assert_eq!(renderer.registrations, 2);
+}
+
+#[test]
+fn reloaded_symbol_uses_resident_content_before_decoding_and_detaches_on_write() {
+    let mut backend = renderer(true);
+    let loaded = |movie_id| {
+        Rc::new(SymbolImage::new(
+            Some(ruffle_memory::SymbolId {
+                movie_id,
+                character_id: 7,
+            }),
+            compressed_source(7),
+        ))
+    };
+    let first = loaded(1);
+    let handle = Pixels::symbol(first.clone())
+        .view(&mut backend)
+        .unwrap()
+        .unwrap();
+    backend.cached_content = Some(first.data.content);
+    drop(first);
+    let mut second = Pixels::symbol(loaded(2));
+    let shared = second.view(&mut backend).unwrap().unwrap();
+    assert_eq!(handle, shared);
+    backend.cached_content = None;
+    assert_eq!(second.view(&mut backend).unwrap().unwrap(), shared);
+    assert_eq!(backend.registrations, 1);
+    second[0] = super::Color::from(0xffabcdef);
+    assert!(second.view(&mut backend).unwrap().is_none());
+    assert_eq!(rgba(&handle), [12, 34, 56, 255]);
+    assert_ne!(loaded(3).view(&mut backend).unwrap(), handle);
+    assert_eq!(backend.registrations, 2);
 }
 
 #[test]

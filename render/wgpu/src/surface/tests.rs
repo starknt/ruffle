@@ -2026,6 +2026,73 @@ fn immutable_bitmap_cache_is_enabled_by_default() {
 
 #[test]
 #[ignore = "requires a real Vulkan adapter"]
+fn immutable_bitmap_content_reuse_requires_a_pristine_resident_symbol() {
+    use crate::bitmap_recipe::BitmapRecipe;
+    use ruffle_render::backend::BitmapUsage;
+    use ruffle_render::bitmap::{Bitmap, BitmapFormat, BitmapSymbol, PixelRegion};
+    use std::any::Any;
+
+    let descriptors = gpu();
+    let target = TextureTarget::new(&descriptors.device, (4, 4)).unwrap();
+    let mut renderer = WgpuRenderBackend::with_options(descriptors.clone(), target, false).unwrap();
+    let symbol = BitmapSymbol {
+        id: ruffle_memory::SymbolId {
+            movie_id: 1,
+            character_id: 2,
+        },
+        content: ruffle_memory::ContentId([3; 32]),
+    };
+    let pixels = || Bitmap::new(4, 4, BitmapFormat::Rgba, vec![255; 64]);
+    for usage in [
+        BitmapUsage::Excluded,
+        BitmapUsage::Mutable,
+        BitmapUsage::OpaqueMutable,
+        BitmapUsage::Symbol,
+    ] {
+        let handle = renderer
+            .register_bitmap_with_usage(pixels(), usage)
+            .unwrap();
+        handle.0.trace_symbol_view(symbol, None);
+        assert!(renderer.cache_immutable_bitmap(&handle));
+        assert!(renderer.cached_bitmap_symbol(symbol.content).is_none());
+        let recipe = (handle.0.as_ref() as &dyn Any)
+            .downcast_ref::<BitmapRecipe>()
+            .unwrap();
+        recipe.resolve(&descriptors.device).unwrap();
+        if usage == BitmapUsage::Symbol {
+            assert_eq!(
+                renderer.cached_bitmap_symbol(symbol.content).unwrap(),
+                handle
+            );
+            recipe
+                .update(pixels(), PixelRegion::for_whole_size(4, 4))
+                .unwrap();
+            assert!(renderer.cached_bitmap_symbol(symbol.content).is_none());
+            recipe.resolve(&descriptors.device).unwrap();
+        }
+        assert!(renderer.cached_bitmap_symbol(symbol.content).is_none());
+    }
+    let handle = renderer
+        .register_bitmap_with_usage(pixels(), BitmapUsage::Symbol)
+        .unwrap();
+    handle.0.trace_symbol_view(symbol, None);
+    renderer.cache_immutable_bitmap(&handle);
+    let recipe = (handle.0.as_ref() as &dyn Any)
+        .downcast_ref::<BitmapRecipe>()
+        .unwrap();
+    recipe.resolve(&descriptors.device).unwrap();
+    assert_eq!(
+        renderer.cached_bitmap_symbol(symbol.content).unwrap(),
+        handle
+    );
+    recipe.record_gpu_write().unwrap();
+    assert!(renderer.cached_bitmap_symbol(symbol.content).is_none());
+    renderer.set_immutable_bitmap_cache_limit(None);
+    assert!(renderer.cached_bitmap_symbol(symbol.content).is_none());
+}
+
+#[test]
+#[ignore = "requires a real Vulkan adapter"]
 fn bitmap_gpu_copy_preserves_the_requested_region() {
     use ruffle_render::bitmap::{Bitmap, BitmapFormat, PixelRegion};
 

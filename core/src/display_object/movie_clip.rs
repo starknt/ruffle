@@ -4117,20 +4117,38 @@ impl<'gc, 'a> MovieClipShared<'gc> {
     ) -> Result<(), Error> {
         let (id, jpeg_data) = reader.read_define_bits_jpeg_2()?;
         let (width, height) = ruffle_render::utils::decode_define_bits_jpeg_dimensions(jpeg_data)?;
-        let bitmap = Character::Bitmap(Gc::new(
-            context.gc(),
-            BitmapCharacter::new(
-                self.movie().symbol_id(id),
-                CompressedBitmap::Jpeg {
-                    data: self.movie().bitmap_payload(Cow::Borrowed(jpeg_data)),
-                    alpha: None,
-                    width,
-                    height,
-                },
-            ),
-        ));
-        self.library_mut(context).register_character(id, bitmap);
+        self.register_jpeg_frame(
+            context,
+            id,
+            CompressedBitmap::Jpeg {
+                data: self.movie().bitmap_payload(Cow::Borrowed(jpeg_data)),
+                alpha: None,
+                width,
+                height,
+            },
+        );
         Ok(())
+    }
+
+    fn register_jpeg_frame(
+        &self,
+        context: &mut UpdateContext<'gc>,
+        id: u16,
+        data: CompressedBitmap,
+    ) {
+        let bitmap = Gc::new(
+            context.gc(),
+            BitmapCharacter::new(self.movie().symbol_id(id), data),
+        );
+        if self
+            .library_mut(context)
+            .register_character(id, Character::Bitmap(bitmap))
+            && let Some(frame) = bitmap.symbol_image().frame_source()
+        {
+            context
+                .renderer
+                .define_bitmap_frame(frame, bitmap.compressed().size());
+        }
     }
 
     #[inline]
@@ -4143,27 +4161,16 @@ impl<'gc, 'a> MovieClipShared<'gc> {
         let jpeg = reader.read_define_bits_jpeg_3(version)?;
         let (width, height) = ruffle_render::utils::decode_define_bits_jpeg_dimensions(jpeg.data)?;
 
-        let bitmap = Gc::new(
-            context.gc(),
-            BitmapCharacter::new(
-                self.movie().symbol_id(jpeg.id),
-                CompressedBitmap::Jpeg {
-                    data: self.movie().bitmap_payload(Cow::Borrowed(jpeg.data)),
-                    alpha: Some(self.movie().bitmap_payload(Cow::Borrowed(jpeg.alpha_data))),
-                    width,
-                    height,
-                },
-            ),
+        self.register_jpeg_frame(
+            context,
+            jpeg.id,
+            CompressedBitmap::Jpeg {
+                data: self.movie().bitmap_payload(Cow::Borrowed(jpeg.data)),
+                alpha: Some(self.movie().bitmap_payload(Cow::Borrowed(jpeg.alpha_data))),
+                width,
+                height,
+            },
         );
-        if self
-            .library_mut(context)
-            .register_character(jpeg.id, Character::Bitmap(bitmap))
-            && let Some(frame) = bitmap.symbol_image().frame_source()
-        {
-            context
-                .renderer
-                .define_bitmap_frame(frame, bitmap.compressed().size());
-        }
         Ok(())
     }
 

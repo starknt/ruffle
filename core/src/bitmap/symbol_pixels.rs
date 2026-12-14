@@ -72,11 +72,17 @@ impl SymbolImage {
     }
     pub(crate) fn frame_source(&self) -> Option<ruffle_render::bitmap::FrameSource> {
         let id = self.symbol?;
-        matches!(&**self.data, CompressedBitmap::Jpeg { alpha: Some(_), .. }).then(|| {
-            ruffle_render::bitmap::FrameSource {
-                id,
-                decoder: std::sync::Arc::<EncodedSymbol>::downgrade(&self.data),
-            }
+        let CompressedBitmap::Jpeg { data, .. } = &**self.data else {
+            return None;
+        };
+        if ruffle_render::utils::determine_jpeg_tag_format(data)
+            != ruffle_render::utils::JpegTagFormat::Jpeg
+        {
+            return None;
+        }
+        Some(ruffle_render::bitmap::FrameSource {
+            id,
+            decoder: std::sync::Arc::<EncodedSymbol>::downgrade(&self.data),
         })
     }
 
@@ -119,6 +125,12 @@ impl SymbolImage {
     ) -> Result<BitmapHandle, ruffle_render::error::Error> {
         if let Some(h) = self.view.borrow().as_ref().and_then(Weak::upgrade) {
             return Ok(BitmapHandle(h));
+        }
+        if self.symbol.is_some()
+            && let Some(view) = renderer.cached_bitmap_symbol(self.data.content)
+        {
+            *self.view.borrow_mut() = Some(std::sync::Arc::downgrade(&view.0));
+            return Ok(view);
         }
         let decoded = self.decode_for_renderer(renderer)?;
         let h = ruffle_memory::SymbolId::enter(self.symbol, || {
