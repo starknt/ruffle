@@ -485,7 +485,7 @@ impl Capture {
                             && recipe
                                 .mesh
                                 .get()
-                                .is_some_and(|m| m.retained_bytes.is_some())
+                                .is_some_and(|m| m.geometry.retained_bytes.is_some())
                     } else if let Some(mesh) = handle.downcast_ref::<crate::mesh::Mesh>() {
                         mesh.vertex_buffer.lease().id().device_generation() == device
                             && mesh.retained_bytes.is_some()
@@ -907,7 +907,7 @@ impl PreparedSnapshot {
             }
             Ok(())
         }
-        let mut commands = CommandList::new();
+        let mut commands = CommandList::with_capacity(self.snapshot.commands.len());
         append(self, &self.snapshot.commands, &mut commands)?;
         Ok(commands)
     }

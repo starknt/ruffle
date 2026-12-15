@@ -34,7 +34,7 @@ pub(crate) struct SmallMeshCache {
 }
 
 impl SmallMeshCache {
-    pub fn key(mesh: &crate::prepare::mesh::PreparedMesh) -> Option<Vec<u8>> {
+    fn key_len(mesh: &crate::prepare::mesh::PreparedMesh) -> Option<usize> {
         if !mesh.gradients.is_empty() {
             return None;
         }
@@ -52,7 +52,34 @@ impl SmallMeshCache {
                 return None;
             }
         }
-        let mut key = Vec::with_capacity(bytes);
+        Some(bytes)
+    }
+
+    /// A single uniform fill can use the same white geometry in every color.
+    /// Keep the original f32 channels: a round trip through SWF's fixed-point
+    /// color transform would lose precision, particularly for translucent fills.
+    pub fn take_solid_color(mesh: &mut crate::prepare::mesh::PreparedMesh) -> Option<[f32; 4]> {
+        use crate::prepare::mesh::PackedVertices;
+
+        if mesh.draws.len() != 1 {
+            return None;
+        }
+        Self::key_len(mesh)?;
+        let PackedVertices::Color(vertices) = &mut mesh.draws[0].vertices else {
+            return None;
+        };
+        let color = vertices.first()?.color;
+        if color == [1.0; 4] || vertices.iter().any(|v| v.color != color) {
+            return None;
+        }
+        for vertex in vertices {
+            vertex.color = [1.0; 4];
+        }
+        Some(color)
+    }
+
+    pub fn key(mesh: &crate::prepare::mesh::PreparedMesh) -> Option<Vec<u8>> {
+        let mut key = Vec::with_capacity(Self::key_len(mesh)?);
         key.extend_from_slice(&(mesh.draws.len() as u32).to_le_bytes());
         for draw in &mesh.draws {
             key.extend_from_slice(&(draw.vertices.bytes().len() as u32).to_le_bytes());
@@ -150,8 +177,50 @@ pub fn retained_mesh_bytes(
 }
 
 #[cfg(test)]
-mod accounting_tests {
+mod tests {
     use super::*;
+    use crate::prepare::mesh::{PackedDraw, PackedVertices, PreparedMesh};
+
+    #[test]
+    fn only_uniform_single_draws_share_geometry_across_fill_colors() {
+        let red = [1.0, 0.0, 0.0, 0.5];
+        let blue = [0.0, 0.0, 1.0, 0.75];
+        let triangle = |colors: [[f32; 4]; 3]| PackedDraw {
+            draw_type: TessDrawType::Color,
+            vertices: PackedVertices::Color(
+                [[0., 0.], [8., 0.], [0., 8.]]
+                    .into_iter()
+                    .zip(colors)
+                    .map(|(position, color)| crate::PosColorVertex { position, color })
+                    .collect(),
+            ),
+            indices: vec![0, 1, 2],
+            mask_index_count: 3,
+        };
+        let mut mesh = PreparedMesh {
+            draws: vec![triangle([red; 3])],
+            gradients: vec![],
+            bounds: None,
+        };
+        assert_eq!(SmallMeshCache::take_solid_color(&mut mesh), Some(red));
+        let key = SmallMeshCache::key(&mesh).unwrap();
+        mesh.draws[0] = triangle([blue; 3]);
+        assert_eq!(SmallMeshCache::take_solid_color(&mut mesh), Some(blue));
+        assert_eq!(SmallMeshCache::key(&mesh).unwrap(), key);
+        mesh.draws[0].mask_index_count = 0;
+        assert_ne!(SmallMeshCache::key(&mesh).unwrap(), key);
+
+        mesh.draws[0] = triangle([red, blue, red]);
+        let original = SmallMeshCache::key(&mesh);
+        assert_eq!(SmallMeshCache::take_solid_color(&mut mesh), None);
+        assert_eq!(SmallMeshCache::key(&mesh), original);
+        mesh.draws = vec![triangle([red; 3]), triangle([blue; 3])];
+        assert_eq!(SmallMeshCache::take_solid_color(&mut mesh), None);
+        mesh.draws.truncate(1);
+        mesh.draws[0].indices = [0, 1, 2].repeat(40);
+        assert_eq!(SmallMeshCache::take_solid_color(&mut mesh), None);
+        assert!(SmallMeshCache::key(&mesh).is_none());
+    }
 
     #[test]
     fn retained_mesh_accounts_for_large_solid_draw_storage() {
@@ -169,15 +238,17 @@ mod accounting_tests {
     }
 }
 
-pub fn as_mesh(handle: &ShapeHandle) -> Result<&Mesh, crate::gpu_runtime::RenderFailure> {
+pub fn mesh_and_color(
+    handle: &ShapeHandle,
+) -> Result<(&Mesh, Option<[f32; 4]>), crate::gpu_runtime::RenderFailure> {
     let value = &*handle.0 as &dyn Any;
     if let Some(mesh) = value.downcast_ref::<Mesh>() {
-        return Ok(mesh);
+        return Ok((mesh, None));
     }
     value
         .downcast_ref::<crate::shape_recipe::ShapeRecipe>()
         .and_then(|recipe| recipe.mesh.get())
-        .map(std::sync::Arc::as_ref)
+        .map(|instance| (instance.geometry.as_ref(), instance.color))
         .ok_or_else(|| {
             crate::gpu_runtime::RenderFailure::new(
                 crate::gpu_runtime::RenderFailureKind::Internal,

@@ -1082,7 +1082,8 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
             {
                 recipe.shared_definition.set(true);
                 if let Some(mesh) = recipe.mesh.get() {
-                    mesh.vertex_buffer
+                    mesh.geometry
+                        .vertex_buffer
                         .lease()
                         .note_mesh_use(ruffle_memory::SymbolId::current());
                 }

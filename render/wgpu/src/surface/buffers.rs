@@ -73,6 +73,7 @@ pub enum DrawVertices<'a> {
     Line,
     RectLine,
     CustomBuffers {
+        color: Option<[f32; 4]>,
         vertex_buffer: crate::gpu_resources::Buffer,
         vertex_range: Range<wgpu::BufferAddress>,
         index_buffer: crate::gpu_resources::Buffer,
@@ -163,7 +164,16 @@ impl ChunkBufferBuilder {
                 [straight(color.r), straight(color.g), straight(color.b), a]
             }
         } else {
-            transform.color_transform.mult_rgba_normalized()
+            let mut mult = transform.color_transform.mult_rgba_normalized();
+            if let DrawVertices::CustomBuffers {
+                color: Some(fill), ..
+            } = vertices
+            {
+                for (channel, tint) in mult.iter_mut().zip(fill) {
+                    *channel *= tint;
+                }
+            }
+            mult
         };
         let instance = Transforms {
             world_matrix: [
@@ -242,6 +252,7 @@ impl ChunkBufferBuilder {
                 vertex_range,
                 index_buffer,
                 indices,
+                ..
             } => DrawOffsets {
                 vertex_buffer: Some(vertex_buffer),
                 index_buffer,

@@ -5,7 +5,7 @@ use crate::blend::TrivialBlend;
 use crate::buffer_pool::TexturePool;
 use crate::gpu_profiler::Scope;
 use crate::graph_encoder::{PlannedList, PlannedOp};
-use crate::mesh::{DrawType, Mesh, as_mesh};
+use crate::mesh::{DrawType, Mesh, mesh_and_color};
 use crate::surface::Surface;
 use crate::surface::buffers::{ChunkBufferBuilder, ChunkBuffers, DrawOffsets, DrawVertices};
 use crate::surface::chunk::{Chunk, ChunkBlendMode, DrawCommand};
@@ -77,6 +77,7 @@ pub fn chunk_blends<'encoder, 'global: 'encoder>(
 struct SolidInputKey {
     vertices: crate::gpu_runtime::ResourceId,
     indices: crate::gpu_runtime::ResourceId,
+    color: Option<[f32; 4]>,
     vertex_range: std::ops::Range<u64>,
     index_range: std::ops::Range<u32>,
     transform: Transform,
@@ -95,7 +96,7 @@ impl SolidInputKey {
         if transform.tz != 0.0 || transform.perspective_projection.is_some() {
             return Ok(None);
         }
-        let mesh = as_mesh(shape)?;
+        let (mesh, color) = mesh_and_color(shape)?;
         let [draw] = mesh.draws.as_slice() else {
             return Ok(None);
         };
@@ -108,6 +109,7 @@ impl SolidInputKey {
         Ok(Some(Self {
             vertices: mesh.vertex_buffer.lease().id(),
             indices: mesh.index_buffer.lease().id(),
+            color,
             vertex_range: draw.vertices.clone(),
             index_range: draw.indices.clone(),
             transform,
@@ -571,7 +573,7 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
     }
 
     fn render_shape(&mut self, shape: ShapeHandle, transform: Transform) {
-        let mesh = match as_mesh(&shape) {
+        let (mesh, color) = match mesh_and_color(&shape) {
             Ok(mesh) => mesh,
             Err(error) => {
                 self.descriptors.runtime.fail(error);
@@ -593,6 +595,7 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
             }
 
             let vertices = DrawVertices::CustomBuffers {
+                color,
                 vertex_buffer: mesh.vertex_buffer.clone(),
                 vertex_range: draw.vertices.clone(),
                 index_buffer: mesh.index_buffer.clone(),

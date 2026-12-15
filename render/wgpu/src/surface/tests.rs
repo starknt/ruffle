@@ -2972,7 +2972,8 @@ fn equal_small_meshes_batch_without_retaining_unloaded_shape_owners() {
         }
     }
     let descriptors = gpu();
-    let target = TextureTarget::new(&descriptors.device, (24, 8)).unwrap();
+    // Leave the same antialiasing margin around every blend input.
+    let target = TextureTarget::new(&descriptors.device, (32, 16)).unwrap();
     let mut renderer = WgpuRenderBackend::with_options(descriptors.clone(), target, false).unwrap();
     let mut handles = Vec::new();
     for (id, color) in [(1, Color::RED), (2, Color::RED), (3, Color::BLUE)] {
@@ -3004,36 +3005,60 @@ fn equal_small_meshes_batch_without_retaining_unloaded_shape_owners() {
     }
     let metrics = ruffle_render::profile::RenderMetrics::default();
     let _scope = ruffle_render::profile::enter(Some(&metrics));
-    let mut commands = CommandList::new();
-    for (i, handle) in handles.iter().enumerate() {
-        let mut transform = Transform::default();
-        transform.matrix.tx = Twips::from_pixels(i as f64 * 8.0);
-        commands.render_shape(handle.clone(), transform);
-    }
+    let draw = |blend| {
+        let mut commands = CommandList::new();
+        for (i, handle) in handles.iter().enumerate() {
+            let mut transform = Transform::default();
+            transform.matrix.tx = Twips::from_pixels(4.0 + i as f64 * 8.0);
+            transform.matrix.ty = Twips::from_pixels(4.0);
+            if blend {
+                let mut child = CommandList::new();
+                child.render_shape(handle.clone(), transform);
+                commands.blend(child, RenderBlendMode::Builtin(BlendMode::Multiply));
+            } else {
+                commands.render_shape(handle.clone(), transform);
+            }
+        }
+        commands
+    };
     renderer
-        .submit_frame(Color::BLACK, commands, vec![])
+        .submit_frame(Color::WHITE, draw(false), vec![])
         .unwrap();
     assert_eq!(
         metrics.snapshot().work.draw_calls,
-        2,
-        "equal immutable geometry must form one instance batch"
+        1,
+        "equal immutable geometry must batch even when the solid fill changes"
     );
     let image = renderer.capture_frame().unwrap().unwrap();
-    for (x, _, pixel) in image.enumerate_pixels() {
+    for (x, y, pixel) in image.enumerate_pixels() {
         assert_eq!(
             pixel.0,
-            if x < 16 {
+            if !(4..28).contains(&x) || !(4..12).contains(&y) {
+                [255, 255, 255, 255]
+            } else if x < 20 {
                 [255, 0, 0, 255]
             } else {
                 [0, 0, 255, 255]
             }
         );
     }
+    // The offscreen inputs have identical local coordinates and buffer IDs.
+    // Their fill colors must still distinguish the cached blend results.
+    let before = metrics.snapshot().work;
+    renderer
+        .submit_frame(Color::WHITE, draw(true), vec![])
+        .unwrap();
+    assert_eq!(metrics.snapshot().work.delta(before).offscreen_targets, 2);
+    assert_eq!(renderer.capture_frame().unwrap().unwrap(), image);
+
     let buffers: std::collections::HashSet<_> = handles
         .iter()
-        .map(|h| crate::mesh::as_mesh(h).unwrap().vertex_buffer.lease().id())
+        .map(|h| {
+            let (mesh, _) = crate::mesh::mesh_and_color(h).unwrap();
+            mesh.vertex_buffer.lease().id()
+        })
         .collect();
-    assert_eq!(buffers.len(), 2);
+    assert_eq!(buffers.len(), 1);
     drop(handles);
     // Keep the renderer/cache alive. It must not keep any shape's GPU allocation.
     renderer
@@ -3086,27 +3111,40 @@ fn repeated_solid_blend_inputs_share_rasterization_without_changing_pixels() {
                     let style = swf::FillStyle::Color(Color::from_rgb(0x48a0dd, 179));
                     let point =
                         |x, y| swf::Point::new(Twips::from_pixels(x), Twips::from_pixels(y));
-                    let shape = renderer
-                        .register_shape(
-                            DistilledShape {
-                                id: 1,
-                                shape_bounds: Default::default(),
-                                edge_bounds: Default::default(),
-                                paths: vec![DrawPath::Fill {
-                                    style: &style,
-                                    winding_rule: FillRule::EvenOdd,
-                                    commands: vec![
-                                        DrawCommand::MoveTo(point(0.0, 0.0)),
-                                        DrawCommand::LineTo(point(12.0, 0.0)),
-                                        DrawCommand::LineTo(point(12.0, 12.0)),
-                                        DrawCommand::LineTo(point(0.0, 12.0)),
-                                        DrawCommand::LineTo(point(0.0, 0.0)),
-                                    ],
-                                }],
-                            },
-                            &NoBitmaps,
+                    let shape = DistilledShape {
+                        id: 1,
+                        shape_bounds: Default::default(),
+                        edge_bounds: Default::default(),
+                        paths: vec![DrawPath::Fill {
+                            style: &style,
+                            winding_rule: FillRule::EvenOdd,
+                            commands: vec![
+                                DrawCommand::MoveTo(point(0.0, 0.0)),
+                                DrawCommand::LineTo(point(12.0, 0.0)),
+                                DrawCommand::LineTo(point(12.0, 12.0)),
+                                DrawCommand::LineTo(point(0.0, 12.0)),
+                                DrawCommand::LineTo(point(0.0, 0.0)),
+                            ],
+                        }],
+                    };
+                    let shape = if reference {
+                        // Bypass instance color extraction and keep the original
+                        // unpremultiplied vertex colors as the pixel reference.
+                        let tess = ruffle_render::tessellator::ShapeTessellator::new()
+                            .tessellate_shape(shape, &NoBitmaps);
+                        let mesh = crate::prepare::mesh::PreparedMesh::pack(tess).unwrap();
+                        let owner = descriptors
+                            .runtime
+                            .issue_owner(crate::gpu_runtime::OwnerKind::Graphic)
+                            .unwrap();
+                        ruffle_render::backend::ShapeHandle(
+                            renderer
+                                .register_prepared_shape(mesh, 1, &NoBitmaps, owner)
+                                .unwrap(),
                         )
-                        .unwrap();
+                    } else {
+                        renderer.register_shape(shape, &NoBitmaps).unwrap()
+                    };
                     // Prepare the shape's exact mesh bounds before measuring reuse.
                     let mut warmup = CommandList::new();
                     warmup.render_shape(shape.clone(), Transform::default());
@@ -3125,6 +3163,8 @@ fn repeated_solid_blend_inputs_share_rasterization_without_changing_pixels() {
                         if i % 2 == 0 {
                             if variant == 1 {
                                 transform.color_transform.b_add = -80;
+                                transform.color_transform.b_multiply = swf::Fixed8::from_f32(0.75);
+                                transform.color_transform.a_multiply = swf::Fixed8::from_f32(0.8);
                             }
                             if variant == 2 {
                                 transform.matrix.a = 1.5;

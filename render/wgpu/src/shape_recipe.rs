@@ -23,13 +23,21 @@ impl BitmapSource for FrozenBitmapSource {
         self.0.get(&id).and_then(|(_, handle)| handle.clone())
     }
 }
+
+/// The renderer shares the GPU buffers. The fill belongs to this shape alone.
+#[derive(Debug)]
+pub struct PublishedMesh {
+    pub geometry: Arc<Mesh>,
+    pub color: Option<[f32; 4]>,
+}
+
 #[derive(Debug)]
 pub struct ShapeRecipe {
     pub static_definition: std::cell::Cell<bool>,
     pub shared_definition: std::cell::Cell<bool>,
     pub owner: ResourceOwner,
     pub device_generation: u64,
-    pub mesh: OnceCell<Arc<Mesh>>,
+    pub mesh: OnceCell<PublishedMesh>,
     pub geometry: RefCell<Option<Arc<OwnedDistilledShape>>>,
     pub bitmaps: FrozenBitmapSource,
     pub scale: f32,
@@ -39,7 +47,7 @@ impl ShapeRecipe {
     pub fn publish<T: RenderTarget>(
         &self,
         backend: &mut WgpuRenderBackend<T>,
-        prepared: crate::prepare::mesh::PreparedMesh,
+        mut prepared: crate::prepare::mesh::PreparedMesh,
     ) -> Result<(), RenderFailure> {
         if self.mesh.get().is_some() {
             return Ok(());
@@ -55,20 +63,23 @@ impl ShapeRecipe {
                 )
             })?
             .id;
-        let mesh = backend.register_prepared_shape(prepared, id, &self.bitmaps, self.owner)?;
+        let color = crate::mesh::SmallMeshCache::take_solid_color(&mut prepared);
+        let geometry = backend.register_prepared_shape(prepared, id, &self.bitmaps, self.owner)?;
         if self.shared_definition.get() {
-            mesh.vertex_buffer.lease().note_mesh_use(None);
+            geometry.vertex_buffer.lease().note_mesh_use(None);
         }
-        let _ = self.mesh.set(mesh);
+        let _ = self.mesh.set(PublishedMesh { geometry, color });
         self.geometry.borrow_mut().take();
         Ok(())
     }
 }
 impl ShapeHandleImpl for ShapeRecipe {
     fn retained_bytes(&self) -> Option<usize> {
-        self.mesh.get().and_then(|mesh| mesh.retained_bytes)
+        self.mesh
+            .get()
+            .and_then(|mesh| mesh.geometry.retained_bytes)
     }
     fn bounds(&self) -> Option<[f64; 4]> {
-        self.mesh.get().and_then(|mesh| mesh.bounds)
+        self.mesh.get().and_then(|mesh| mesh.geometry.bounds)
     }
 }
