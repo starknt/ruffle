@@ -19,7 +19,7 @@ const COLUMNS: u32 = PAGE_SIDE / TILE;
 const SLOTS_PER_PAGE: usize = (COLUMNS * COLUMNS) as usize;
 const MAX_PAGES: usize = 16;
 const MAX_FILTERS: usize = 3;
-const BUSY_DRAWS: usize = 8;
+pub(super) const BUSY_DRAWS: usize = 8;
 const QUIET_FRAMES: u32 = 120;
 
 // An index collision only replaces a slot. Full command and filter equality

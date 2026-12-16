@@ -74,6 +74,9 @@ impl ResourceScheduler {
     pub fn tick(&self) -> u64 {
         self.0.clock.fetch_add(1, Ordering::Relaxed)
     }
+    pub(crate) fn limit(&self, class: ReclaimClass) -> u64 {
+        self.0.limits[class as usize]
+    }
     pub fn bytes(&self, class: ReclaimClass) -> u64 {
         self.0.bytes[class as usize].load(Ordering::Relaxed)
     }

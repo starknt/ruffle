@@ -37,7 +37,7 @@ pub struct CacheImage {
     weak_self: Weak<Self>,
     version: AtomicU64,
     /// Identical post-filter pixels can have different per-instance owners.
-    pub(super) tile_id: AtomicU64,
+    pub(super) filtered_id: AtomicU64,
     resident: OnceLock<Texture>,
     history: Mutex<Option<History>>,
     mask: OnceLock<Arc<MaskRaster>>,
@@ -71,7 +71,7 @@ impl CacheImage {
             height,
             weak_self: weak.clone(),
             version: AtomicU64::new(1),
-            tile_id: AtomicU64::new(0),
+            filtered_id: AtomicU64::new(0),
             resident: OnceLock::new(),
             history: Mutex::new(None),
             mask: OnceLock::new(),
@@ -200,7 +200,7 @@ impl CacheImage {
             .clone()
     }
     pub fn written(&self) -> Result<(), RenderFailure> {
-        self.tile_id.store(0, Ordering::Relaxed);
+        self.filtered_id.store(0, Ordering::Relaxed);
         if let Some(mask) = self.mask.get() {
             mask.evict_oldest();
         }

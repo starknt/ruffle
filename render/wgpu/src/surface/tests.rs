@@ -1375,6 +1375,7 @@ fn cached_bitmap_alpha_mask_reuses_the_exact_raster_until_an_input_changes() {
                     reference = Some(output);
                 }
                 if frame == 1 || frame == 4 {
+                    assert_eq!(metrics.snapshot().work.mask_raster_misses, 1);
                     assert_eq!(
                         metrics.snapshot().work.offscreen_targets,
                         1,
@@ -1382,6 +1383,7 @@ fn cached_bitmap_alpha_mask_reuses_the_exact_raster_until_an_input_changes() {
                     );
                 }
                 if frame == 3 || frame == 5 {
+                    assert_eq!(metrics.snapshot().work.mask_raster_hits, 1);
                     assert_eq!(
                         metrics.snapshot().work.offscreen_targets,
                         0,
@@ -2259,6 +2261,61 @@ fn destroyed_readback_buffer_returns_error_without_publishing_pixels()
     assert!(!published.get());
 
     Ok(())
+}
+
+#[test]
+#[ignore = "requires a Vulkan adapter"]
+fn pool_hits_require_an_available_compatible_resource() {
+    let descriptors = gpu();
+    let target = TextureTarget::new_without_readback(&descriptors.device, (1, 1)).unwrap();
+    let renderer = WgpuRenderBackend::with_options(descriptors.clone(), target, false).unwrap();
+    let mut textures = crate::buffer_pool::TexturePool::new(
+        crate::idle_pool::Budget::with_runtime(&descriptors.runtime),
+    );
+    let metrics = ruffle_render::profile::RenderMetrics::default();
+    let _scope = ruffle_render::profile::enter(Some(&metrics));
+    let format = wgpu::TextureFormat::Rgba8Unorm;
+    let mut take = || {
+        textures
+            .get_texture(
+                &descriptors,
+                wgpu::Extent3d {
+                    width: 8,
+                    height: 4,
+                    depth_or_array_layers: 1,
+                },
+                wgpu::TextureUsages::RENDER_ATTACHMENT,
+                format,
+                4,
+            )
+            .unwrap()
+    };
+    let first = take();
+    // The descriptor is already present, but the first texture is still in use.
+    let second = take();
+    drop(first);
+    drop(take());
+    drop(second);
+    let readback = |height| {
+        let size = crate::utils::BufferDimensions::new(1, height, format);
+        drop(
+            renderer
+                .offscreen_buffer_pool
+                .take(&descriptors, size)
+                .unwrap(),
+        );
+    };
+    readback(1);
+    readback(5); // The available buffer is too small.
+    readback(3); // The larger returned buffer can serve this request.
+    let work = metrics.snapshot().work;
+    assert_eq!((work.texture_pool_hits, work.texture_pool_misses), (1, 2));
+    assert_eq!(work.texture_pool_hit_bytes, 8 * 4 * 4 * 4);
+    assert_eq!(
+        work.texture_pool_miss_bytes,
+        2 * work.texture_pool_hit_bytes
+    );
+    assert_eq!((work.readback_pool_hits, work.readback_pool_misses), (1, 2));
 }
 
 #[test]
@@ -8181,13 +8238,20 @@ fn common_pipeline_preparation_reuses_the_draw_caches_without_submitting() {
 #[test]
 #[ignore = "requires a Vulkan adapter"]
 fn filtered_groups_survive_new_cache_handles_but_not_stale_pixels() {
+    for count in [1, 5, 7, 8, 64] {
+        check_filtered_group_replay(count);
+    }
+}
+
+fn check_filtered_group_replay(count: u8) {
     use ruffle_render::{
         backend::BitmapCacheEntry,
         bitmap::{PixelRegion, PixelSnapping},
         filters::Filter,
         transform::Transform,
     };
-    let descriptors = gpu();
+    let mut descriptors = gpu();
+    Arc::get_mut(&mut descriptors).unwrap().blend_rasters = Some(true);
     let target = TextureTarget::new(&descriptors.device, (64, 32)).unwrap();
     let mut renderer = WgpuRenderBackend::with_options(descriptors, target, false).unwrap();
     let metrics = ruffle_render::profile::RenderMetrics::default();
@@ -8198,7 +8262,7 @@ fn filtered_groups_survive_new_cache_handles_but_not_stale_pixels() {
     for frame in 0..5 {
         let mut entries = Vec::new();
         let mut display = CommandList::new();
-        for i in 0..64 {
+        for i in 0..count {
             let handle = if frame == 2 && i == 0 {
                 first.take().unwrap()
             } else {
@@ -8257,18 +8321,37 @@ fn filtered_groups_survive_new_cache_handles_but_not_stale_pixels() {
                 );
             }
         }
-        let before = metrics.snapshot().work.cache_filter_replays;
+        // A second draw prevents the direct single-bitmap blend shortcut.
+        rect(&mut display, 36., 3., 4., 6., Color::RED);
+        let mut stage = CommandList::new();
+        stage.blend(display, RenderBlendMode::Builtin(BlendMode::Lighten));
+        let before = metrics.snapshot().work;
         assert!(renderer.prepare_frame().unwrap());
         let packet = renderer
-            .capture_stage_packet(Color::BLACK, display, entries)
+            .capture_stage_packet(Color::BLACK, stage, entries)
             .unwrap();
         renderer.submit_stage_packet(packet).unwrap();
         pictures.push(renderer.capture_frame().unwrap().unwrap().into_raw());
-        hits.push(metrics.snapshot().work.cache_filter_replays - before);
+        let work = metrics.snapshot().work.delta(before);
+        assert_eq!(work.cache_filter_group_lookups, u64::from(count));
+        // Small batches first store on frame 1. Frame 2 overwrites the
+        // original handle, not the retained source from frame 1.
+        let blend_hit = if count < 8 { frame == 3 } else { frame == 1 };
+        assert_eq!(work.blend_raster_hits, u64::from(blend_hit));
+        assert_eq!(work.blend_raster_hits + work.blend_raster_misses, 1);
+        hits.push(work.cache_filter_replays);
     }
     assert_eq!(pictures[0], pictures[1]);
     assert_ne!(pictures[0], pictures[2]);
     assert_eq!(pictures[0], pictures[3]);
     assert_ne!(pictures[0], pictures[4]);
-    assert_eq!(hits, [0, 64, 63, 63, 63]);
+    let n = u64::from(count);
+    assert_eq!(
+        hits,
+        if count < 8 {
+            [0, 0, n - 1, n, n - 1]
+        } else {
+            [0, n, n - 1, n - 1, n - 1]
+        }
+    );
 }

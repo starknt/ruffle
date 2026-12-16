@@ -561,7 +561,7 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
                     });
                     if let Some(cache) = cache {
                         cache
-                            .tile_id
+                            .filtered_id
                             .store(id, std::sync::atomic::Ordering::Relaxed);
                         cache.finish_redraw(history);
                     }
@@ -571,10 +571,12 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
                 ruffle_render::profile::work(|w| w.filtered_tile_misses += 1);
             }
             let samples = self.surface.sample_count();
-            let group_key = if count >= 64
-                && display.is_none()
+            // Even a quiet frame can reuse output from a busier frame.
+            let group_key = if display.is_none()
                 && tile.is_none()
                 && self.filter_groups.is_some()
+                && !entry.filters.is_empty()
+                && history.is_some()
                 && prepared.versioned_filter_inputs()
             {
                 history
@@ -589,7 +591,7 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
                 cache,
                 texture,
                 history.as_ref(),
-            ) && let Some(source) = groups.lookup(
+            ) && let Some((source, pixels)) = groups.lookup(
                 key,
                 next,
                 cache,
@@ -609,6 +611,9 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
                         },
                     );
                 self.finish_bitmap_write(&entry.handle)?;
+                cache
+                    .filtered_id
+                    .store(pixels, std::sync::atomic::Ordering::Relaxed);
                 cache.finish_redraw(history);
                 ruffle_render::profile::work(|w| w.cache_filter_replays += 1);
                 self.active_frame.maybe_flush(&self.descriptors)?;
@@ -857,7 +862,7 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
                 )?
             {
                 cache
-                    .tile_id
+                    .filtered_id
                     .store(id, std::sync::atomic::Ordering::Relaxed);
             }
             if let Some(cache) = cache {
@@ -868,6 +873,7 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
                         cache,
                         samples,
                         self.active_frame.command_encoder.raw.pending_bitmap_write(),
+                        count,
                     );
                 }
             }

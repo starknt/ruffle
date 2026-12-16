@@ -164,6 +164,17 @@ impl SuccessResponse for Response {
     fn allows_movie_cache(&self) -> bool {
         self.allows_movie_cache
     }
+
+    fn allows_session_movie_cache(&self) -> bool {
+        // Only the scheduler creates these from a verified VFS hit or a
+        // response eligible for publication. Exclude raw network streams.
+        !self.allows_movie_cache
+            && match &self.response_body {
+                ResponseBody::Shared(Some(_)) | ResponseBody::Disk(Some(_)) => true,
+                ResponseBody::Scheduled(Some(body)) => body.cacheable(),
+                _ => false,
+            }
+    }
     fn url(&self) -> std::borrow::Cow<'_, str> {
         std::borrow::Cow::Borrowed(&self.url)
     }

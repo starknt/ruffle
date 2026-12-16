@@ -872,6 +872,10 @@ pub(super) struct UnsharedBody {
     permit: TransferPermit,
 }
 impl UnsharedBody {
+    pub(super) fn cacheable(&self) -> bool {
+        self.disk.is_some()
+    }
+
     pub async fn read(self) -> Result<AssetBytes, Error> {
         let state = self.permit.state.clone();
         let bytes = self.buffer().await?;

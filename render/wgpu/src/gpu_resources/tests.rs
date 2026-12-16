@@ -996,6 +996,8 @@ fn material_cache_releases_expired_views_but_preserves_recorded_bindings() {
 fn temporary_material_cache_respects_ranges_layouts_lru_and_reclamation() {
     let device = device(8192);
     let cache = crate::material_cache::MaterialCache::new(device.runtime(), 2);
+    let metrics = ruffle_render::profile::RenderMetrics::default();
+    let _scope = ruffle_render::profile::enter(Some(&metrics));
     let buffer = device
         .create_buffer(&wgpu::BufferDescriptor {
             label: None,
@@ -1050,6 +1052,9 @@ fn temporary_material_cache_respects_ranges_layouts_lru_and_reclamation() {
     device.runtime().scheduler().reclaim();
     assert_eq!(device.runtime().stats().cache_retained_bytes, 0);
     assert_ne!(first, get(&first_layout, 0));
+    let work = metrics.snapshot().work;
+    assert_eq!(work.material_cache_hits, 2);
+    assert_eq!(work.material_cache_misses, 5);
     // Recorded handles remain usable after eviction; storage still belongs to them.
     drop(cache);
     assert_eq!(device.runtime().stats().total_bytes, 1024);

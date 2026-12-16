@@ -73,7 +73,7 @@ impl MovieBudgets {
             .try_acquire_many_owned(input.admission_units(Some(length)));
         let snapshot = match reservation {
             Ok(reservation) => Ok(MovieInput {
-                allows_movie_cache: false,
+                cache_mode: None,
                 bytes,
                 loader_request: None,
                 abort: None,
@@ -98,7 +98,7 @@ impl MovieBudgets {
                         let mut data = vec![0; length];
                         file.read_exact(&mut data)?;
                         Ok(MovieInput {
-                            allows_movie_cache: false,
+                            cache_mode: None,
                             bytes: data.into(),
                             loader_request: None,
                             abort: None,

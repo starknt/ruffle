@@ -141,11 +141,13 @@ impl MaterialCache {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some(entry) = state.entries.get_mut(&key) {
                 entry.age = self.scheduler.tick();
+                ruffle_render::profile::work(|w| w.material_cache_hits += 1);
                 return Ok(entry.group.clone());
             }
         }
         // Allocation/reclamation may call back into this cache. Hold no cache
         // mutex across either operation. A miss never blocks mandatory rendering.
+        ruffle_render::profile::work(|w| w.material_cache_misses += 1);
         let group = device.create_bind_group(desc)?;
         if let Some(ticket) = self
             .scheduler

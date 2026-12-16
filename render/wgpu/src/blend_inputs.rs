@@ -138,7 +138,7 @@ impl Key {
                     let handle = &*bitmap.0 as &dyn Any;
                     let id = handle
                         .downcast_ref::<CacheImage>()
-                        .map_or(0, |c| c.tile_id.load(Ordering::Relaxed));
+                        .map_or(0, |c| c.filtered_id.load(Ordering::Relaxed));
                     let source = if id != 0 {
                         Pixels::Filtered(id)
                     } else if handle.is::<CacheImage>()

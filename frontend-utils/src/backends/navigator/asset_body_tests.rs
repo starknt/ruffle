@@ -69,6 +69,7 @@ async fn two_large_fresh_hits_wait_for_body_handoff_or_cancellation() {
     };
     let first = ready(fetch("first")).await.map_err(|e| e.error).unwrap();
     assert!(first.allows_movie_cache());
+    assert!(!first.allows_session_movie_cache());
     assert_eq!(first.buffered_body_len(), Some(disk.size));
     let address = disk.last_address.load(Ordering::SeqCst);
     let mut second = fetch("second");
@@ -337,6 +338,7 @@ async fn validated_large_body_keeps_disk_credit_after_http_completes() {
         !response.allows_movie_cache(),
         "account cache must not publish a shared FWS"
     );
+    assert!(response.allows_session_movie_cache());
     assert_eq!(scheduler.stats().revalidated, 1);
     assert_eq!(scheduler.inner.borrow().active, 0);
     assert_eq!(scheduler.disk_reads.available_permits(), 0);
@@ -349,6 +351,40 @@ async fn validated_large_body_keeps_disk_credit_after_http_completes() {
     assert_eq!(scheduler.disk_reads.available_permits(), 1);
     drop(send);
     ready(server).await.unwrap();
+}
+
+#[tokio::test]
+async fn credentialed_movie_reuse_needs_a_cacheable_response_and_validator() {
+    for (extra, eligible) in [
+        ("ETag: \"a\"\r\n", true),
+        ("", false),
+        ("ETag: \"a\"\r\nCache-Control: private\r\n", false),
+        ("ETag: \"a\"\r\nCache-Control: no-store\r\n", false),
+        ("ETag: \"a\"\r\nVary: Cookie\r\n", false),
+    ] {
+        let mut backend = new_test_backend(false);
+        let scheduler = backend.configure_buffered_assets(|_| true);
+        let _disk = Disk::mount(&scheduler, 32);
+        let (url, send, server) = serve(
+            format!("HTTP/1.1 200 OK\r\n{extra}Content-Length: 32\r\n\r\n"),
+            true,
+        )
+        .await;
+        backend
+            .cookies
+            .jar
+            .add_cookie_str("account=test; Path=/", &url);
+        let response =
+            ready(backend.fetch_buffered(Request::get(url.into()), FetchReason::LoadSwf))
+                .await
+                .map_err(|e| e.error)
+                .unwrap();
+        assert!(!response.allows_movie_cache());
+        assert_eq!(response.allows_session_movie_cache(), eligible);
+        drop(response);
+        drop(send);
+        ready(server).await.unwrap();
+    }
 }
 
 #[tokio::test]

@@ -211,6 +211,12 @@ pub trait SuccessResponse {
         false
     }
 
+    /// Whether a cacheable response may reuse a decoded movie only within
+    /// this session. The loader must still obtain the full authorized body.
+    fn allows_session_movie_cache(&self) -> bool {
+        false
+    }
+
     /// The final URL obtained after any redirects.
     fn url(&self) -> Cow<'_, str>;
 

@@ -245,11 +245,25 @@ impl<T: PooledResource, D: BufferDescription> BufferPool<T, D> {
                 .budget
                 .take(self.owner.key, |v: &(T, D)| description.cost_to_use(&v.1))
         };
+        let reused = cached.is_some();
         let (item, description) = match cached {
             Some(cached) => cached,
             None => ((self.constructor)(descriptors, &description)?, description),
         };
         let bytes = (self.bytes)(&description);
+        ruffle_render::profile::work(|work| match (self.owner.kind, reused) {
+            (0, true) => {
+                work.texture_pool_hits += 1;
+                work.texture_pool_hit_bytes += bytes;
+            }
+            (0, false) => {
+                work.texture_pool_misses += 1;
+                work.texture_pool_miss_bytes += bytes;
+            }
+            (1, true) => work.readback_pool_hits += 1,
+            (1, false) => work.readback_pool_misses += 1,
+            _ => {}
+        });
         item.set_idle(false);
         Ok(PoolEntry {
             item: Some(item),

@@ -131,7 +131,16 @@ impl Budget {
     pub fn put<T: Send + Sync + 'static>(&self, pool: u64, kind: usize, bytes: u64, item: T) {
         let ticket = match &self.1 {
             Some(scheduler) => {
-                match scheduler.admit(crate::resource_scheduler::ReclaimClass::Idle, bytes) {
+                use crate::resource_scheduler::ReclaimClass::Idle;
+                // Returning one large MSAA attachment can otherwise evict
+                // hundreds of smaller filter targets every frame. A large
+                // texture may use free space, but cannot displace other items.
+                let ticket = if kind == 0 && bytes > scheduler.limit(Idle) / 4 {
+                    scheduler.admit_optional(Idle, bytes)
+                } else {
+                    scheduler.admit(Idle, bytes)
+                };
+                match ticket {
                     Some(ticket) => Some(ticket),
                     None => return,
                 }
@@ -288,6 +297,38 @@ impl crate::resource_scheduler::Reclaim for Mutex<State> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_large_attachment_uses_spare_space_without_flushing_smaller_targets() {
+        use crate::resource_scheduler::{ReclaimClass::Idle, ResourceScheduler};
+        let scheduler = ResourceScheduler::new(64, 0);
+        let mut budget = Budget::new(Some(64));
+        budget.1 = Some(scheduler.clone());
+        scheduler.register(Idle, budget.0.clone());
+        let small = budget.key();
+        let large = budget.key();
+        for i in 0..4u8 {
+            budget.put(small, 0, 12, i);
+        }
+        budget.put(large, 0, 48, 42u8);
+        assert_eq!(scheduler.bytes(Idle), 48);
+        assert!(!budget.contains(large));
+        for _ in 0..4 {
+            assert!(budget.take(small, |_: &u8| Some(())).is_some());
+        }
+        budget.put(large, 0, 48, 42u8);
+        assert_eq!(budget.take(large, |_: &u8| Some(())), Some(42));
+        assert_eq!(scheduler.bytes(Idle), 0);
+        // The normal LRU still admits a texture exactly at the threshold.
+        for i in 0..5u8 {
+            budget.put(small, 0, 16, i);
+        }
+        assert_eq!(scheduler.bytes(Idle), 64);
+        assert!(budget.end_frame(None).2 <= 64);
+        budget.clear_pool(small);
+        assert_eq!(scheduler.bytes(Idle), 0);
+    }
+
     #[test]
     fn joint_lru_and_submission_order() {
         let b = Budget::new(Some(8));

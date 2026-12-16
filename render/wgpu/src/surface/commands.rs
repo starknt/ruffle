@@ -885,6 +885,7 @@ impl WgpuCommandHandler<'_, '_> {
                 PoolOrArcTexture::Manual(texture)
             } else {
                 ruffle_render::profile::work(|w| {
+                    w.blend_raster_misses += u64::from(raster_key.is_some());
                     w.offscreen_targets += 1;
                     w.offscreen_pixels += u64::from(region.width) * u64::from(region.height);
                 });
@@ -1139,6 +1140,10 @@ impl WgpuCommandHandler<'_, '_> {
                 .map_or((None, None), |(raster, key)| raster.lookup(key, scheduler));
             let inputs = u64::from(direct.is_none()) + u64::from(cached.is_none());
             ruffle_render::profile::work(|w| {
+                if cache_input.is_some() {
+                    w.mask_raster_hits += u64::from(cached.is_some());
+                    w.mask_raster_misses += u64::from(cached.is_none());
+                }
                 w.offscreen_targets += inputs;
                 w.offscreen_pixels += inputs * u64::from(region.width) * u64::from(region.height);
             });

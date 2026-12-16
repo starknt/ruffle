@@ -176,8 +176,14 @@ impl Default for MovieBudgets {
     }
 }
 
+#[derive(Clone, Copy)]
+enum CacheMode {
+    Session,
+    Persistent,
+}
+
 pub(super) struct MovieInput {
-    allows_movie_cache: bool,
+    cache_mode: Option<CacheMode>,
     pub bytes: bytes::Bytes,
     pub loader_request: Option<LoaderRequest>,
     pub abort: Option<futures::future::AbortHandle>,
@@ -200,7 +206,7 @@ impl MovieBudgets {
     async fn snapshot(&self, bytes: bytes::Bytes) -> MovieInput {
         let reservation = self.input.reserve(Some(bytes.len())).await;
         MovieInput {
-            allows_movie_cache: false,
+            cache_mode: None,
             bytes,
             loader_request: None,
             abort: None,
@@ -230,7 +236,13 @@ impl MovieBudgets {
         {
             return Err(Error::FetchError("Mismatched Loader response".into()));
         }
-        let allows_movie_cache = response.allows_movie_cache();
+        let cache_mode = if response.allows_movie_cache() {
+            Some(CacheMode::Persistent)
+        } else if response.allows_session_movie_cache() {
+            Some(CacheMode::Session)
+        } else {
+            None
+        };
         let buffered = response.buffered_body_len();
         let reservation = match reservation {
             Some(permit) => permit,
@@ -246,7 +258,7 @@ impl MovieBudgets {
         }
         let held = self.input.settle(reservation, bytes.len());
         Ok(MovieInput {
-            allows_movie_cache,
+            cache_mode,
             bytes,
             loader_request,
             abort: None,
@@ -329,11 +341,18 @@ impl Preparation {
         let decoded = window
             .reserve(sized.as_ref().map(|payload| payload.decode_peak))
             .await;
+        let mode = if info.is_some() {
+            // Never let a generated loadBytes URL inherit disk eligibility.
+            (url.starts_with("https://") || url.starts_with("http://"))
+                .then_some(CacheMode::Session)
+        } else {
+            input.cache_mode
+        };
+        let cache = mode
+            .zip(budget.cache.as_ref())
+            .map(|(mode, cache)| (mode, cache.clone()));
         let inline = matches!(self, Self::Inline)
-            && !(input.allows_movie_cache
-                && info.is_none()
-                && budget.cache.is_some()
-                && !use_inline_movie_parse(&url))
+            && !(cache.is_some() && !use_inline_movie_parse(&url))
             && (use_inline_movie_parse(&url) || (!needs_probe && !kind.is_image()));
         let current = move || {
             if input.abort.as_ref().is_some_and(|read| read.is_aborted()) {
@@ -343,11 +362,6 @@ impl Preparation {
             } else {
                 Ok(())
             }
-        };
-        let cache = if input.allows_movie_cache && info.is_none() {
-            budget.cache.clone()
-        } else {
-            None
         };
         let scope = window.scope.clone();
         let prepare = move || {
@@ -363,7 +377,7 @@ impl Preparation {
                 loader_url,
                 info,
                 input.loader_request,
-                cache.as_ref(),
+                cache.as_ref().map(|(mode, cache)| (*mode, cache)),
             )?;
             current()?;
             let retained = payload.handoff_bytes(&content);
@@ -474,7 +488,7 @@ fn prepare_payload(
     loader_url: Option<String>,
     load_bytes_info: Option<LoadBytesInfo>,
     loader_request: Option<LoaderRequest>,
-    cache: Option<&ruffle_common::tag_utils::MovieCache>,
+    cache: Option<(CacheMode, &ruffle_common::tag_utils::MovieCache)>,
 ) -> Result<PreparedContent, swf::error::Error> {
     let source = &payload.source;
     if payload.kind.is_image() {
@@ -490,10 +504,13 @@ fn prepare_payload(
     if payload.kind != ContentType::Swf {
         return Ok(PreparedContent::Other(source.clone()));
     }
-    let movie = match cache {
-        Some(cache) => cache.load(source, url, loader_url)?,
-        None => SwfMovieData::from_data(source, url, loader_url, load_bytes_info)?
-            .with_shared_bytes(true),
+    let movie = match (cache, load_bytes_info) {
+        (Some((_, cache)), Some(info)) => cache.load_snapshot(source, url, loader_url, info)?,
+        (Some((CacheMode::Persistent, cache)), None) => cache.load(source, url, loader_url)?,
+        (Some((CacheMode::Session, cache)), None) => cache.load_session(source, url, loader_url)?,
+        (None, info) => {
+            SwfMovieData::from_data(source, url, loader_url, info)?.with_shared_bytes(true)
+        }
     }
     .with_compressed_len(payload.transport_len);
     // The movie records the original transport length for progress/bytesTotal;

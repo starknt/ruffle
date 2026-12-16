@@ -21,6 +21,9 @@ const MAX_FILE: usize = 64 << 20;
 const BUDGET: u64 = 256 << 20;
 
 const RECENT_FILES: usize = 512;
+const SESSION_BYTES: usize = 8 << 20;
+const SESSION_FILES: usize = 64;
+
 type Prepared = (HeaderExt, Weak<MovieBytes>);
 type Slot = Arc<Mutex<Option<Prepared>>>;
 
@@ -33,6 +36,9 @@ struct Index {
 #[derive(Default, Debug)]
 struct Recent {
     index: Mutex<Index>,
+    // Short-lived, already charged immutable bytes. Never hold a loader,
+    // a script context, credentials or a movie instance here.
+    session: Mutex<VecDeque<Arc<MovieBytes>>>,
     live: AtomicU64,
     mapped: AtomicU64,
     decoded: AtomicU64,
@@ -50,6 +56,24 @@ pub struct MovieCacheStats {
 }
 
 impl Recent {
+    fn retain_session(&self, file: &Arc<MovieBytes>) {
+        let size = file.file_capacity();
+        let manager = file.charge.scope().manager();
+        let limit = SESSION_BYTES.min((manager.budget_bytes() / 128) as usize);
+        if size > limit || manager.pressure().level != ruffle_memory::PressureLevel::Normal {
+            return;
+        }
+        let mut entries = self.session.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(index) = entries.iter().position(|other| Arc::ptr_eq(file, other)) {
+            entries.remove(index);
+        }
+        let mut bytes = entries.iter().map(|e| e.file_capacity()).sum::<usize>();
+        while bytes + size > limit || entries.len() >= SESSION_FILES {
+            bytes -= entries.pop_front().unwrap().file_capacity();
+        }
+        entries.push_back(file.clone());
+    }
+
     fn slot(&self, key: ContentId) -> Slot {
         let mut index = self.index.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(slot) = index.slots.get(&key) {
@@ -167,6 +191,47 @@ impl MovieCache {
         url: String,
         loader_url: Option<String>,
     ) -> Result<SwfMovieData, swf::error::Error> {
+        self.load_authorized(source, url, loader_url, None, true)
+    }
+
+    /// The caller already received this exact body for the current request.
+    /// Session-only inputs must never read or publish a persistent FWS.
+    pub fn load_session(
+        &self,
+        source: &[u8],
+        url: String,
+        loader_url: Option<String>,
+    ) -> Result<SwfMovieData, swf::error::Error> {
+        self.load_authorized(source, url, loader_url, None, false)
+    }
+
+    /// loadBytes already owns a complete input snapshot. Reuse only its
+    /// immutable decode, rebuilding the movie and sandbox for this loader.
+    pub fn load_snapshot(
+        &self,
+        source: &[u8],
+        url: String,
+        loader_url: Option<String>,
+        info: LoadBytesInfo,
+    ) -> Result<SwfMovieData, swf::error::Error> {
+        self.load_authorized(source, url, loader_url, Some(info), false)
+    }
+
+    /// Release at most one reference per maintenance step, without waiting
+    /// for a preparation worker. Active loaders continue owning their bytes.
+    pub fn trim_session(&self) -> Option<usize> {
+        let file = self.recent.session.try_lock().ok()?.pop_front()?;
+        Some(file.file_capacity())
+    }
+
+    fn load_authorized(
+        &self,
+        source: &[u8],
+        url: String,
+        loader_url: Option<String>,
+        info: Option<LoadBytesInfo>,
+        persistent: bool,
+    ) -> Result<SwfMovieData, swf::error::Error> {
         let length = source
             .get(4..8)
             .map(|s| u32::from_le_bytes(s.try_into().unwrap()) as usize)
@@ -175,25 +240,30 @@ impl MovieCache {
             || PREFIX + length as u64 > self.budget
             || source.get(3) == Some(&0)
         {
-            return SwfMovieData::from_data(source, url, loader_url, None)
+            return SwfMovieData::from_data(source, url, loader_url, info)
                 .map(|m| m.with_shared_bytes(true));
         }
         // Do not promote local file inputs into an installation-wide public cache.
-        if self
-            .host
-            .as_ref()
-            .is_some_and(|host| !host.allows_movie(&url))
+        if info.is_none()
+            && self
+                .host
+                .as_ref()
+                .is_some_and(|host| !host.allows_movie(&url))
         {
-            return SwfMovieData::from_data(source, url, loader_url, None)
+            return SwfMovieData::from_data(source, url, loader_url, info)
                 .map(|m| m.with_shared_bytes(true));
         }
-        let key = ContentId::from_parts(&[MAGIC, source]);
+        let domain = if persistent { MAGIC } else { b"RFLMEM01" };
+        let key = ContentId::from_parts(&[domain, source]);
         let slot = self.recent.slot(key);
         // Only contenders for this exact source wait, on the preparation pool.
         // The shared index is never held during disk I/O or decoding.
         let mut prepared = slot.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((header, weak)) = prepared.as_ref() {
             if let Some(file) = weak.upgrade() {
+                if !persistent {
+                    self.recent.retain_session(&file);
+                }
                 self.recent.live.fetch_add(1, Relaxed);
                 self.recent.saved_bytes.fetch_add(length as u64, Relaxed);
                 return Ok(SwfMovieData::from_backing(
@@ -201,19 +271,23 @@ impl MovieCache {
                     file,
                     url,
                     loader_url,
-                    None,
+                    info,
                     source.len(),
                 ));
             }
             self.recent.invalidated.fetch_add(1, Relaxed);
         }
-        let name: String = key.0.iter().map(|b| format!("{b:02x}")).collect();
-        let path = self.directory.join(name).with_extension("fws");
-        if let Some((header, backing)) = self.read(&path, source, length, key) {
+        let path = persistent.then(|| {
+            let name: String = key.0.iter().map(|b| format!("{b:02x}")).collect();
+            self.directory.join(name).with_extension("fws")
+        });
+        if let Some(path) = &path
+            && let Some((header, backing)) = self.read(path, source, length, key)
+        {
             *prepared = Some((header.clone(), Arc::downgrade(&backing)));
             self.recent.mapped.fetch_add(1, Relaxed);
             if let Some(host) = &self.host {
-                host.hit(&path);
+                host.hit(path);
             }
             return Ok(SwfMovieData::from_backing(
                 header,
@@ -225,12 +299,16 @@ impl MovieCache {
             ));
         }
         self.recent.decoded.fetch_add(1, Relaxed);
-        let movie = SwfMovieData::from_data(source, url, loader_url, None)?.with_shared_bytes(true);
+        let movie = SwfMovieData::from_data(source, url, loader_url, info)?.with_shared_bytes(true);
         if let Some(file) = movie.shared_file()
             && file.file().len() == length
         {
             *prepared = Some((movie.header().clone(), Arc::downgrade(&file)));
-            let _ = self.write(&path, key, file.file());
+            if let Some(path) = path {
+                let _ = self.write(&path, key, file.file());
+            } else {
+                self.recent.retain_session(&file);
+            }
         }
         Ok(movie)
     }
@@ -374,4 +452,40 @@ impl MovieCache {
         temp.persist(path)?;
         Ok(())
     }
+}
+
+#[test]
+fn snapshots_share_only_decoded_bytes_and_rebuild_the_loader_sandbox() {
+    let root = tempfile::tempdir().unwrap();
+    let cache = MovieCache::open(root.path()).unwrap();
+    let mut data = Vec::new();
+    swf::write_swf(
+        &swf::Header::default_with_swf_version(10),
+        &[swf::Tag::ShowFrame],
+        &mut data,
+    )
+    .unwrap();
+    data.resize(96 * 1024, 0);
+    data[4..8].copy_from_slice(&(96 * 1024u32).to_le_bytes());
+    let load = |name: &str, loader_sandbox_type| {
+        cache
+            .load_snapshot(
+                &data,
+                format!("https://example.org/{name}/[[DYNAMIC]]/1"),
+                Some(format!("https://example.org/{name}")),
+                LoadBytesInfo {
+                    loader_sandbox_type,
+                },
+            )
+            .unwrap()
+    };
+    let first = load("a", SandboxType::LocalWithFile);
+    let second = load("b", SandboxType::Remote);
+    assert!(first.is_from_bytes() && second.is_from_bytes());
+    assert_eq!(first.sandbox_type(), SandboxType::LocalWithFile);
+    assert_eq!(second.sandbox_type(), SandboxType::Remote);
+    assert_eq!(second.loader_url(), Some("https://example.org/b"));
+    assert_eq!(second.url(), "https://example.org/b/[[DYNAMIC]]/1");
+    assert_eq!((cache.stats().memory_hits, cache.stats().decodes), (1, 1));
+    assert_eq!(MovieCache::usage(root.path()).unwrap(), (0, 0));
 }
